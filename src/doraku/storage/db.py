@@ -147,6 +147,7 @@ CREATE TABLE IF NOT EXISTS file_sync_stamps (
     rel_path TEXT PRIMARY KEY,
     mtime_ns INTEGER NOT NULL,
     sha256 TEXT NOT NULL,
+    last_snapshot_text TEXT NOT NULL DEFAULT '',
     last_synced_at TEXT NOT NULL
 );
 
