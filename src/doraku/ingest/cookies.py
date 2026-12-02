@@ -233,9 +233,7 @@ class CookieStore:
         valid_names = {e.name for e in valid}
         auth_keys = _PLATFORM_AUTH_KEYS.get(pid, ())
         if pid == "x":
-            has_auth = ("auth_token" in valid_names and "ct0" in valid_names) or (
-                "auth_token" in valid_names
-            )
+            has_auth = "auth_token" in valid_names and "ct0" in valid_names
         elif auth_keys:
             has_auth = any(k in valid_names for k in auth_keys)
         else:

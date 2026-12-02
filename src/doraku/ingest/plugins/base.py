@@ -155,17 +155,39 @@ class AgentReachAdapter:
 
         out_text = stdout.decode("utf-8", errors="replace").strip()
         err_text = stderr.decode("utf-8", errors="replace").strip()
+        parsed_json: dict[str, Any] | None = None
+        if out_text:
+            try:
+                raw_parsed = json.loads(out_text)
+                if isinstance(raw_parsed, dict):
+                    parsed_json = raw_parsed
+            except json.JSONDecodeError:
+                parsed_json = None
+
         if proc.returncode != 0:
+            # Agent-Reach writes structured error envelopes (e.g. NEED_LOGIN / NEED_SETUP) to stdout with exit 1.
+            if parsed_json is not None and parsed_json.get("ok") is False:
+                self.logger.log(
+                    "WARN",
+                    "ingest.agent_reach",
+                    f"agent-reach returned error envelope ({proc.returncode})",
+                    plugin_id=channel,
+                    error_kind=str((parsed_json.get("error") or {}).get("code") or "agent_reach_error"),
+                )
+                return parsed_json
+            err_detail = (err_text or out_text)[:400]
             self.logger.log(
                 "ERROR",
                 "ingest.agent_reach",
                 f"agent-reach exited {proc.returncode}",
                 plugin_id=channel,
                 error_kind="subprocess_error",
-                detail={"stderr": err_text[:400]},
+                detail={"output": err_detail},
             )
-            raise RuntimeError(f"Agent-Reach failed ({proc.returncode}): {err_text[:200]}")
+            raise RuntimeError(f"Agent-Reach failed ({proc.returncode}): {err_detail[:200]}")
 
+        if parsed_json is not None:
+            return parsed_json
         try:
             parsed = json.loads(out_text)
             return parsed if isinstance(parsed, dict) else {"data": parsed}

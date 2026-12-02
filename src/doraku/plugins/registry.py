@@ -90,6 +90,10 @@ class PluginRegistry:
             )
             if cur.rowcount == 0:
                 raise KeyError(f"Unknown plugin: {plugin_id}")
+            conn.execute(
+                "UPDATE sources SET enabled = ?, updated_at = ? WHERE plugin_id = ?",
+                (1 if enabled else 0, now, plugin_id),
+            )
             row = conn.execute(
                 "SELECT * FROM plugins_state WHERE plugin_id = ?", (plugin_id,)
             ).fetchone()

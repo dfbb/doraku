@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import shutil
 import sys
+import tempfile
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 from pathlib import Path
@@ -19,6 +21,7 @@ from markdownify import markdownify as html_to_md
 from doraku.daemon.jobs import JobContext, JobPhase
 from doraku.ingest.cookies import CookieStore
 from doraku.ingest.dedup import ingest_document
+from doraku.ingest.files import _parse_subtitles
 from doraku.ingest.plugins.base import (
     AgentReachAdapter,
     FetchedContent,
@@ -41,7 +44,28 @@ _X_WEB_BEARER = (
     "AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs"
     "%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA"
 )
-_HN_ITEM_ID_RE = re.compile(r'class=["\']athing["\'][^>]*id=["\'](\d+)["\']')
+_X_DEFAULT_BOOKMARKS_QUERY_ID = "tmd4ifV8HfekwPukPzw2qg"
+
+
+def _decode_bucket_cursors(cursor: str | None) -> dict[str, str]:
+    if not cursor or not cursor.strip():
+        return {}
+    raw = cursor.strip()
+    if raw.startswith("{"):
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                return {str(k): str(v) for k, v in parsed.items() if str(v).strip()}
+        except json.JSONDecodeError:
+            pass
+    return {"__legacy__": raw}
+
+
+def _encode_bucket_cursors(cursors: dict[str, str]) -> str:
+    cleaned = {str(k): str(v) for k, v in cursors.items() if k != "__legacy__" and str(v).strip()}
+    if not cleaned:
+        return ""
+    return json.dumps(cleaned, ensure_ascii=False, sort_keys=True)
 
 
 def _utc_now_iso() -> str:
@@ -70,15 +94,18 @@ def _clean_html(raw_html: str) -> str:
 def _ensure_source_row(db: Database, source_id: str, plugin_id: str, display_name: str) -> None:
     now = _utc_now_iso()
     with db.connect() as conn:
+        ps = conn.execute("SELECT enabled FROM plugins_state WHERE plugin_id = ?", (plugin_id,)).fetchone()
+        enabled_val = int(ps["enabled"]) if ps is not None else 1
         conn.execute(
             """
             INSERT INTO sources(id, plugin_id, name, url, config_json, enabled, health_status, created_at, updated_at)
-            VALUES (?, ?, ?, '', '{}', 1, 'unknown', ?, ?)
+            VALUES (?, ?, ?, '', '{}', ?, 'unknown', ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
+                enabled = excluded.enabled,
                 updated_at = excluded.updated_at
             """,
-            (source_id, plugin_id, display_name, now, now),
+            (source_id, plugin_id, display_name, enabled_val, now, now),
         )
 
 
@@ -255,6 +282,10 @@ class ZhihuBookmarkPlugin(BookmarkSourcePlugin):
                 if coll_resp.status_code in {401, 403}:
                     return ListResult(outcome=SyncOutcome.AUTH_EXPIRED, next_cursor=prev_cursor, errors=[{"plugin_id": "zhihu", "error": f"HTTP {coll_resp.status_code}"}])
                 collections = (coll_resp.json() or {}).get("data") or []
+                bucket_cursors = _decode_bucket_cursors(prev_cursor)
+                next_cursors = dict(bucket_cursors)
+                legacy_cursor = bucket_cursors.get("__legacy__")
+                coll_errors: list[dict[str, Any]] = []
                 for coll in collections:
                     cid = str(coll.get("id") or "")
                     ctitle = str(coll.get("title") or cid)
@@ -264,8 +295,13 @@ class ZhihuBookmarkPlugin(BookmarkSourcePlugin):
                         f"https://www.zhihu.com/api/v4/collections/{quote(cid)}/items",
                         params={"limit": 20, "offset": 0},
                     )
+                    if items_resp.status_code in {401, 403}:
+                        return ListResult(outcome=SyncOutcome.AUTH_EXPIRED, next_cursor=prev_cursor, errors=[{"plugin_id": "zhihu", "error": f"HTTP {items_resp.status_code}"}])
                     if items_resp.status_code != 200:
+                        coll_errors.append({"plugin_id": "zhihu", "collection_id": cid, "error": f"HTTP {items_resp.status_code}"})
                         continue
+                    bucket_prev = bucket_cursors.get(cid) or legacy_cursor
+                    bucket_first: str | None = None
                     for entry in (items_resp.json() or {}).get("data") or []:
                         content = entry.get("content") or {}
                         ctype = str(content.get("type") or "answer")
@@ -273,8 +309,10 @@ class ZhihuBookmarkPlugin(BookmarkSourcePlugin):
                         if not obj_id:
                             continue
                         ext_id = f"zhihu:{ctype}:{obj_id}"
-                        if prev_cursor and ext_id == prev_cursor:
+                        if bucket_prev and ext_id == bucket_prev:
                             break
+                        if bucket_first is None:
+                            bucket_first = ext_id
                         question = content.get("question") or {}
                         title = str(content.get("title") or question.get("title") or f"Zhihu {ctype} {obj_id}")
                         url = str(content.get("url") or "")
@@ -306,13 +344,19 @@ class ZhihuBookmarkPlugin(BookmarkSourcePlugin):
                                 },
                             )
                         )
+                    if bucket_first:
+                        next_cursors[cid] = bucket_first
         except Exception as exc:
             self.logger.log("WARN", "ingest.bookmarks.zhihu", f"list failed: {type(exc).__name__}", plugin_id="zhihu")
             return ListResult(outcome=SyncOutcome.CONTENT_FETCH_FAILED, next_cursor=prev_cursor, errors=[{"plugin_id": "zhihu", "error": str(exc)[:200]}])
 
+        if coll_errors and not items:
+            return ListResult(outcome=SyncOutcome.CONTENT_FETCH_FAILED, items=[], next_cursor=prev_cursor, errors=coll_errors)
         if not items:
             return ListResult(outcome=SyncOutcome.ZERO_NEW, items=[], next_cursor=prev_cursor)
-        return ListResult(outcome=SyncOutcome.SUCCESS, items=items, next_cursor=items[0].external_id)
+        encoded_next = _encode_bucket_cursors(next_cursors) or items[0].external_id
+        outcome = SyncOutcome.PARTIAL_SUCCESS if coll_errors else SyncOutcome.SUCCESS
+        return ListResult(outcome=outcome, items=items, next_cursor=encoded_next, errors=coll_errors)
 
     async def fetch_item_content(self, item: ItemRef) -> FetchedContent:
         body_md = _clean_html(str(item.metadata.get("html_body") or "")) or item.summary or item.title
@@ -378,10 +422,11 @@ class XBookmarkPlugin(BookmarkSourcePlugin):
             "variables": json.dumps({"count": 20, "includePromotedContent": False}),
             "features": json.dumps({"responsive_web_graphql_exclude_directive_enabled": True}),
         }
+        query_id = str(self._plugin_config().get("graphql_bookmarks_query_id") or _X_DEFAULT_BOOKMARKS_QUERY_ID).strip()
         items: list[ItemRef] = []
         try:
             async with self._client(headers) as client:
-                resp = await client.get("https://x.com/i/api/graphql/Bookmarks/Bookmarks", params=params)
+                resp = await client.get(f"https://x.com/i/api/graphql/{quote(query_id)}/Bookmarks", params=params)
                 if resp.status_code in {401, 403}:
                     self.logger.log("WARN", "ingest.bookmarks.x", "X auth expired during bookmark sync", plugin_id="x", error_kind="auth_expired", detail={"http_status": resp.status_code})
                     return ListResult(outcome=SyncOutcome.AUTH_EXPIRED, next_cursor=prev_cursor, errors=[{"plugin_id": "x", "error": f"HTTP {resp.status_code}"}])
@@ -545,12 +590,38 @@ class WeiboBookmarkPlugin(BookmarkSourcePlugin):
             try:
                 async with self._client(headers) as client:
                     resp = await client.get("https://weibo.com/ajax/statuses/longtext", params={"id": mblogid})
-                    if resp.status_code == 200:
-                        long_txt = str(((resp.json() or {}).get("data") or {}).get("longTextContent") or "").strip()
-                        if long_txt:
-                            body = long_txt
-            except Exception:
-                pass
+                    if resp.status_code in {401, 403}:
+                        return FetchedContent(
+                            outcome=SyncOutcome.AUTH_EXPIRED,
+                            title=item.title,
+                            canonical_url=item.url,
+                            error=f"Weibo longtext HTTP {resp.status_code}",
+                        )
+                    if resp.status_code != 200:
+                        return FetchedContent(
+                            outcome=SyncOutcome.CONTENT_FETCH_FAILED,
+                            title=item.title,
+                            canonical_url=item.url,
+                            error=f"Weibo longtext HTTP {resp.status_code}",
+                        )
+                    payload = resp.json() or {}
+                    if payload.get("ok") != 1:
+                        return FetchedContent(
+                            outcome=SyncOutcome.CONTENT_FETCH_FAILED,
+                            title=item.title,
+                            canonical_url=item.url,
+                            error="Weibo longtext payload ok != 1",
+                        )
+                    long_txt = str((payload.get("data") or {}).get("longTextContent") or "").strip()
+                    if long_txt:
+                        body = long_txt
+            except Exception as exc:
+                return FetchedContent(
+                    outcome=SyncOutcome.CONTENT_FETCH_FAILED,
+                    title=item.title,
+                    canonical_url=item.url,
+                    error=f"Weibo longtext failed: {type(exc).__name__}",
+                )
         retweet = str(item.metadata.get("retweet_text") or "").strip()
         md = f"# {item.title}\n\n{body}\n"
         if retweet:
@@ -640,6 +711,9 @@ class YouTubeBookmarkPlugin(BookmarkSourcePlugin):
             )
 
         items: list[ItemRef] = []
+        bucket_cursors = _decode_bucket_cursors(prev_cursor)
+        next_cursors = dict(bucket_cursors)
+        legacy_cursor = bucket_cursors.get("__legacy__")
         for pid in playlists:
             playlist_url = pid if pid.startswith("http") else f"https://www.youtube.com/playlist?list={pid}"
             args = ["--flat-playlist", "--dump-json", "--playlist-end", "25"]
@@ -654,6 +728,8 @@ class YouTubeBookmarkPlugin(BookmarkSourcePlugin):
                 if "sign in" in lower or "login" in lower or "403" in lower or "401" in lower:
                     return ListResult(outcome=SyncOutcome.AUTH_EXPIRED, next_cursor=prev_cursor, errors=[{"plugin_id": "youtube", "error": err[:200]}])
                 return ListResult(outcome=SyncOutcome.CONTENT_FETCH_FAILED, next_cursor=prev_cursor, errors=[{"plugin_id": "youtube", "error": err[:200]}])
+            bucket_prev = bucket_cursors.get(pid) or legacy_cursor
+            bucket_first: str | None = None
             for line in out.splitlines():
                 if not line.strip():
                     continue
@@ -665,8 +741,10 @@ class YouTubeBookmarkPlugin(BookmarkSourcePlugin):
                 if not vid:
                     continue
                 ext_id = f"youtube:{vid}"
-                if prev_cursor and ext_id == prev_cursor:
+                if bucket_prev and ext_id == bucket_prev:
                     break
+                if bucket_first is None:
+                    bucket_first = ext_id
                 upload_date = str(info.get("upload_date") or "")
                 pub = f"{upload_date[:4]}-{upload_date[4:6]}-{upload_date[6:8]}" if len(upload_date) == 8 else None
                 items.append(
@@ -686,14 +764,51 @@ class YouTubeBookmarkPlugin(BookmarkSourcePlugin):
                         },
                     )
                 )
+            if bucket_first:
+                next_cursors[pid] = bucket_first
 
         if not items:
             return ListResult(outcome=SyncOutcome.ZERO_NEW, items=[], next_cursor=prev_cursor)
-        return ListResult(outcome=SyncOutcome.SUCCESS, items=items, next_cursor=items[0].external_id)
+        encoded_next = _encode_bucket_cursors(next_cursors) or items[0].external_id
+        return ListResult(outcome=SyncOutcome.SUCCESS, items=items, next_cursor=encoded_next)
 
     async def fetch_item_content(self, item: ItemRef) -> FetchedContent:
         transcript = ""
-        if self.agent_reach is not None:
+        cookie_file = self.cookie_store.export_netscape_for_platform("youtube")
+        # 1. Prefer direct yt-dlp VTT extraction with 0600 cookie file so [HH:MM:SS] timestamps and private videos work.
+        with tempfile.TemporaryDirectory(prefix="doraku-yt-subs-") as td:
+            try:
+                os.chmod(td, 0o700)
+            except OSError:
+                pass
+            args = [
+                "--skip-download",
+                "--no-simulate",
+                "--write-subs",
+                "--write-auto-subs",
+                "--sub-langs",
+                "zh-Hans,zh,en,en-orig",
+                "--sub-format",
+                "vtt",
+                "-o",
+                str(Path(td) / "%(id)s.%(ext)s"),
+            ]
+            if cookie_file is not None:
+                args.extend(["--cookies", str(cookie_file)])
+            args.append(item.url)
+            try:
+                rc, _, _ = await self._ytdlp_runner(args)
+                if rc == 0:
+                    vtt_files = sorted(Path(td).glob("*.vtt"))
+                    if vtt_files:
+                        raw_vtt = vtt_files[0].read_text(encoding="utf-8", errors="replace")
+                        parsed_body, _ = _parse_subtitles(raw_vtt)
+                        transcript = parsed_body.strip()
+            except Exception:
+                transcript = ""
+
+        # 2. Fallback to Agent-Reach subtitle channel when yt-dlp produced no VTT
+        if not transcript and self.agent_reach is not None:
             try:
                 res = await self.agent_reach.run("youtube", "subtitle", [item.url], timeout=45.0)
                 if res.get("ok") and res.get("items"):
@@ -774,7 +889,12 @@ class HackerNewsBookmarkPlugin(BookmarkSourcePlugin):
                     return ListResult(outcome=SyncOutcome.AUTH_EXPIRED, next_cursor=prev_cursor, errors=[{"plugin_id": "hackernews", "error": f"HTTP {fav_resp.status_code}"}])
                 if fav_resp.status_code in {429, 503}:
                     return ListResult(outcome=SyncOutcome.RATE_LIMITED, next_cursor=prev_cursor, errors=[{"plugin_id": "hackernews", "error": f"HTTP {fav_resp.status_code}"}])
-                item_ids = _HN_ITEM_ID_RE.findall(fav_resp.text)[:20]
+                soup = BeautifulSoup(fav_resp.text, "html.parser")
+                item_ids = [
+                    str(tr.get("id")).strip()
+                    for tr in soup.select("tr.athing")
+                    if tr.get("id") and str(tr.get("id")).strip().isdigit()
+                ][:20]
                 for hn_id in item_ids:
                     ext_id = f"hn:{hn_id}"
                     if prev_cursor and ext_id == prev_cursor:
@@ -814,8 +934,10 @@ class HackerNewsBookmarkPlugin(BookmarkSourcePlugin):
     async def fetch_item_content(self, item: ItemRef) -> FetchedContent:
         article_md = _clean_html(str(item.metadata.get("self_text") or ""))
         comments_md: list[str] = []
+        external_fetch_failed = False
+        has_external_url = bool(item.url and "news.ycombinator.com/item" not in item.url)
         async with self._client() as client:
-            if item.url and "news.ycombinator.com/item" not in item.url:
+            if has_external_url:
                 try:
                     resp = await client.get(item.url)
                     if resp.status_code == 200:
@@ -827,8 +949,10 @@ class HackerNewsBookmarkPlugin(BookmarkSourcePlugin):
                             node = soup.find("article") or soup.find("main") or soup.body
                             if node:
                                 article_md = node.get_text("\n\n", strip=True)
+                    else:
+                        external_fetch_failed = True
                 except Exception:
-                    pass
+                    external_fetch_failed = True
             for kid in (item.metadata.get("kids") or [])[:5]:
                 try:
                     c_resp = await client.get(f"https://hacker-news.firebaseio.com/v0/item/{kid}.json")
@@ -841,6 +965,14 @@ class HackerNewsBookmarkPlugin(BookmarkSourcePlugin):
                             comments_md.append(f"- **{cdata.get('by', 'anon')}**: {ctext}")
                 except Exception:
                     continue
+
+        if has_external_url and external_fetch_failed and not article_md:
+            return FetchedContent(
+                outcome=SyncOutcome.CONTENT_FETCH_FAILED,
+                title=item.title,
+                canonical_url=item.url,
+                error="Failed to fetch linked HN article body",
+            )
 
         sections = [f"# {item.title}"]
         if article_md:
@@ -909,6 +1041,7 @@ async def sync_bookmark_source(
             "errors": [],
         }
 
+    truncated = len(list_res.items) > limit
     items = list_res.items[:limit]
     total = len(items)
     ingested_ids: list[str] = []
@@ -918,6 +1051,18 @@ async def sync_bookmark_source(
         item_key = item.external_id
         if ctx is not None and ctx.is_phase_done(item_key, JobPhase.CONVERTED):
             continue
+        origin_ref = item.url or item.external_id
+        # Skip duplicate upstream fetch/discovery append on retry if this exact (channel, origin_ref) is already archived.
+        with db.connect() as conn:
+            already = conn.execute(
+                "SELECT doc_id FROM discoveries WHERE channel = ? AND origin_ref = ? LIMIT 1",
+                (plugin.plugin_id, origin_ref),
+            ).fetchone()
+        if already is not None:
+            if ctx is not None:
+                ctx.mark_phase_done(item_key, JobPhase.CONVERTED, {"doc_id": str(already["doc_id"]), "skipped": True})
+            continue
+
         fetched = await plugin.fetch_item_content(item)
         if fetched.outcome in {SyncOutcome.CONTENT_FETCH_FAILED, SyncOutcome.AUTH_EXPIRED, SyncOutcome.UNAVAILABLE}:
             failed_count += 1
@@ -933,7 +1078,7 @@ async def sync_bookmark_source(
             body=fetched.body or item.summary or item.title,
             source_type="bookmark",
             channel=plugin.plugin_id,
-            origin_ref=item.url or item.external_id,
+            origin_ref=origin_ref,
             author=fetched.author or item.author,
             published_at=fetched.published_at or item.published_at,
             canonical_url=fetched.canonical_url or item.url,
@@ -944,7 +1089,13 @@ async def sync_bookmark_source(
             ctx.mark_phase_done(item_key, JobPhase.CONVERTED, {"doc_id": res.doc_id})
             ctx.update_progress(idx, total, f"{plugin.plugin_id}: synced {idx}/{total}")
 
-    if failed_count == 0 and list_res.next_cursor:
+    can_commit_cursor = (
+        failed_count == 0
+        and not truncated
+        and list_res.outcome != SyncOutcome.PARTIAL_SUCCESS
+        and bool(list_res.next_cursor)
+    )
+    if can_commit_cursor and list_res.next_cursor:
         commit_bookmark_cursor(
             db,
             plugin.plugin_id,
@@ -955,13 +1106,18 @@ async def sync_bookmark_source(
         )
         outcome = SyncOutcome.SUCCESS
     else:
+        reason = (
+            f"{failed_count} items pending retry"
+            if failed_count > 0
+            else ("batch truncated at limit; cursor deferred" if truncated else "partial listing; cursor deferred")
+        )
         _mark_source_health(
             db,
             plugin.plugin_id,
             plugin.plugin_id,
             plugin.display_name,
             "degraded" if failed_count > 0 else "healthy",
-            f"{failed_count} items pending retry" if failed_count > 0 else "",
+            reason,
         )
         outcome = SyncOutcome.PARTIAL_SUCCESS if ingested_ids else SyncOutcome.CONTENT_FETCH_FAILED
 

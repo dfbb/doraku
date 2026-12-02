@@ -129,6 +129,9 @@ class DorakuTuiApp(App[None]):
     async def on_mount(self) -> None:
         await self.refresh_all_data()
 
+    async def on_unmount(self) -> None:
+        await self.client.aclose()
+
     async def refresh_all_data(self) -> None:
         await self.load_feed()
         await self.load_proposals()
@@ -195,7 +198,11 @@ class DorakuTuiApp(App[None]):
     async def rate_selected_doc(self, score: int) -> dict[str, Any] | None:
         if not self.selected_doc_id:
             return None
-        res = await self.client.set_rating(self.selected_doc_id, score)
+        try:
+            res = await self.client.set_rating(self.selected_doc_id, score)
+        except Exception as exc:
+            self._set_status(f"评分失败: {exc}")
+            return None
         self._set_status(f"已给 {self.selected_doc_id} 评为 {score}★（独立于个人立场）")
         await self._render_selected_doc()
         return res
@@ -203,7 +210,11 @@ class DorakuTuiApp(App[None]):
     async def set_selected_stance(self, stance: str) -> dict[str, Any] | None:
         if not self.selected_doc_id:
             return None
-        res = await self.client.set_stance(self.selected_doc_id, stance)
+        try:
+            res = await self.client.set_stance(self.selected_doc_id, stance)
+        except Exception as exc:
+            self._set_status(f"标记立场失败: {exc}")
+            return None
         self._set_status(f"已标记 {self.selected_doc_id} 态度为 {stance}")
         await self._render_selected_doc()
         return res
@@ -213,7 +224,11 @@ class DorakuTuiApp(App[None]):
         cleaned = query.strip()
         if not cleaned:
             return []
-        self.search_hits = await self.client.search(cleaned, scope=scope)
+        try:
+            self.search_hits = await self.client.search(cleaned, scope=scope)
+        except Exception as exc:
+            self._set_status(f"检索失败: {exc}")
+            return []
         lv = self.query_one("#search-list", ListView)
         await lv.clear()
         for hit in self.search_hits:
@@ -267,12 +282,16 @@ class DorakuTuiApp(App[None]):
     ) -> dict[str, Any] | None:
         if not self.selected_proposal_id:
             return None
-        res = await self.client.act_on_proposal(
-            self.selected_proposal_id,
-            action,
-            edited_statement=edited_statement,
-            revision_reason=revision_reason,
-        )
+        try:
+            res = await self.client.act_on_proposal(
+                self.selected_proposal_id,
+                action,
+                edited_statement=edited_statement,
+                revision_reason=revision_reason,
+            )
+        except Exception as exc:
+            self._set_status(f"提案操作失败: {exc}")
+            return None
         self._set_status(f"提案 {self.selected_proposal_id} 执行 {action} -> {res.get('status')}")
         await self.load_proposals()
         return res
@@ -293,23 +312,44 @@ class DorakuTuiApp(App[None]):
             self.active_session_id = str(self.chat_sessions[0]["id"])
 
     async def create_chat_session(self, title: str, *, context_refs: list[dict[str, Any]] | None = None) -> dict[str, Any]:
-        sess = await self.client.create_chat_session(title, context_refs=context_refs)
+        try:
+            sess = await self.client.create_chat_session(title, context_refs=context_refs)
+        except Exception as exc:
+            self._set_status(f"创建会话失败: {exc}")
+            return {}
         self.active_session_id = str(sess["id"])
         await self.load_chat_and_skills()
+        self.query_one("#chat-transcript", Static).update(f"已创建会话: {title} ({self.active_session_id})")
         self._set_status(f"已创建共享会话 {self.active_session_id}（WebGUI 同步可见）")
         return sess
 
     async def send_chat_message(self, text: str) -> str:
         if not self.active_session_id:
-            await self.create_chat_session("TUI 对话")
+            created = await self.create_chat_session("TUI 对话")
+            if not created:
+                return ""
         assert self.active_session_id is not None
         chunks: list[str] = []
-        async for ev in self.client.stream_chat_message(self.active_session_id, text):
-            delta = ev.get("delta")
-            if isinstance(delta, str):
-                chunks.append(delta)
+        stream_err = ""
+        try:
+            async for ev in self.client.stream_chat_message(self.active_session_id, text):
+                if ev.get("type") == "error" or ev.get("error"):
+                    stream_err = str(ev.get("error") or ev.get("message") or "Pi chat error")
+                delta = ev.get("delta")
+                if isinstance(delta, str):
+                    chunks.append(delta)
+        except Exception as exc:
+            stream_err = str(exc)
+        if stream_err:
+            self._set_status(f"对话失败: {stream_err}")
+            return ""
         reply = "".join(chunks)
-        self.query_one("#chat-transcript", Static).update(f"User: {text}\n\nPi: {reply}")
+        try:
+            msgs = await self.client.list_chat_messages(self.active_session_id)
+            rendered = "\n\n".join(f"{m.get('role')}: {m.get('content')}" for m in msgs)
+            self.query_one("#chat-transcript", Static).update(rendered or f"User: {text}\n\nPi: {reply}")
+        except Exception:
+            self.query_one("#chat-transcript", Static).update(f"User: {text}\n\nPi: {reply}")
         return reply
 
     async def run_skill_work(
@@ -322,17 +362,26 @@ class DorakuTuiApp(App[None]):
         instructions: str = "",
     ) -> dict[str, Any]:
         result: dict[str, Any] = {}
-        async for ev in self.client.generate_work_stream(
-            work_type=work_type,
-            skill_name=skill_id,
-            topic=title,
-            audience=audience,
-            instructions=instructions,
-            session_id=self.active_session_id,
-        ):
-            if ev.get("work_id"):
-                result = ev
-        self._set_status(f"Skill {skill_id} 作品已入库: {result.get('work_id', 'done')}")
+        stream_err = ""
+        try:
+            async for ev in self.client.generate_work_stream(
+                work_type=work_type,
+                skill_name=skill_id,
+                topic=title,
+                audience=audience,
+                instructions=instructions,
+                session_id=self.active_session_id,
+            ):
+                if ev.get("type") == "error" or ev.get("error"):
+                    stream_err = str(ev.get("error") or ev.get("message") or "Work generation failed")
+                if ev.get("work_id"):
+                    result = ev
+        except Exception as exc:
+            stream_err = str(exc)
+        if stream_err or not result.get("work_id"):
+            self._set_status(f"Skill {skill_id} 创作失败: {stream_err or 'no work_id returned'}")
+            return {"error": stream_err or "no work_id returned"}
+        self._set_status(f"Skill {skill_id} 作品已入库: {result['work_id']}")
         return result
 
     # --- Workspace 5: Jobs & Logs ---
@@ -371,63 +420,69 @@ class DorakuTuiApp(App[None]):
     # --- Button & List events ---
     async def on_button_pressed(self, event: Button.Pressed) -> None:
         bid = event.button.id
-        if bid == "btn-refresh-feed":
-            await self.client.refresh_feed()
-            await self.load_feed()
-        elif bid == "btn-rate-5":
-            await self.rate_selected_doc(5)
-        elif bid == "btn-stance-disagree":
-            await self.set_selected_stance("disagree")
-        elif bid == "btn-search":
-            q = self.query_one("#search-input", Input).value
-            await self.run_search(q)
-        elif bid == "btn-prop-approve":
-            await self.act_on_selected_proposal("approve")
-        elif bid == "btn-prop-evidence":
-            await self.act_on_selected_proposal("needs_evidence")
-        elif bid == "btn-prop-defer":
-            await self.act_on_selected_proposal("defer")
-        elif bid == "btn-prop-reject":
-            await self.act_on_selected_proposal("reject")
-        elif bid == "btn-new-session":
-            await self.create_chat_session("TUI 研究讨论")
-        elif bid == "btn-send-chat":
-            inp = self.query_one("#chat-input", Input)
-            if inp.value.strip():
-                await self.send_chat_message(inp.value.strip())
-                inp.value = ""
-        elif bid == "btn-run-skill":
-            await self.run_skill_work(skill_id="viewpoint-blog", title="TUI 观点博客", work_type="blog")
-        elif bid == "btn-filter-logs":
-            lvl = self.query_one("#log-level", Input).value.strip() or None
-            jid = self.query_one("#log-job", Input).value.strip() or None
-            src = self.query_one("#log-source", Input).value.strip() or None
-            await self.load_logs(level=lvl, job_id=jid, source=src)
-        elif bid == "btn-active-search":
-            res = await self.client.trigger_active_search()
-            self._set_status(f"已触发主动搜索任务: {res.get('job_id')}")
-            await self.load_logs()
+        try:
+            if bid == "btn-refresh-feed":
+                await self.client.refresh_feed()
+                await self.load_feed()
+            elif bid == "btn-rate-5":
+                await self.rate_selected_doc(5)
+            elif bid == "btn-stance-disagree":
+                await self.set_selected_stance("disagree")
+            elif bid == "btn-search":
+                q = self.query_one("#search-input", Input).value
+                await self.run_search(q)
+            elif bid == "btn-prop-approve":
+                await self.act_on_selected_proposal("approve")
+            elif bid == "btn-prop-evidence":
+                await self.act_on_selected_proposal("needs_evidence")
+            elif bid == "btn-prop-defer":
+                await self.act_on_selected_proposal("defer")
+            elif bid == "btn-prop-reject":
+                await self.act_on_selected_proposal("reject")
+            elif bid == "btn-new-session":
+                await self.create_chat_session("TUI 研究讨论")
+            elif bid == "btn-send-chat":
+                inp = self.query_one("#chat-input", Input)
+                if inp.value.strip():
+                    await self.send_chat_message(inp.value.strip())
+                    inp.value = ""
+            elif bid == "btn-run-skill":
+                await self.run_skill_work(skill_id="viewpoint-blog", title="TUI 观点博客", work_type="blog")
+            elif bid == "btn-filter-logs":
+                lvl = self.query_one("#log-level", Input).value.strip() or None
+                jid = self.query_one("#log-job", Input).value.strip() or None
+                src = self.query_one("#log-source", Input).value.strip() or None
+                await self.load_logs(level=lvl, job_id=jid, source=src)
+            elif bid == "btn-active-search":
+                res = await self.client.trigger_active_search()
+                self._set_status(f"已触发主动搜索任务: {res.get('job_id')}")
+                await self.load_logs()
+        except Exception as exc:
+            self._set_status(f"操作失败: {exc}")
 
     async def on_list_view_selected(self, event: ListView.Selected) -> None:
         lid = event.list_view.id
         idx = event.list_view.index
         if idx is None:
             return
-        if lid == "feed-list" and 0 <= idx < len(self.feed_items):
-            self.selected_doc_id = str(self.feed_items[idx]["doc_id"])
-            await self._render_selected_doc()
-        elif lid == "search-list" and 0 <= idx < len(self.search_hits):
-            hit = self.search_hits[idx]
-            self.query_one("#search-detail", Static).update(
-                f"# {hit.get('title')}\nScope: {hit.get('scope')} | ID: {hit.get('doc_id')}\n\n{hit.get('snippet', '')}"
-            )
-        elif lid == "proposals-list":
-            pending = [p for p in self.proposals if p.get("status") == "pending"] or self.proposals
-            if 0 <= idx < len(pending):
-                self.selected_proposal_id = str(pending[idx]["id"])
-                self._render_proposal(pending[idx])
-        elif lid == "sessions-list" and 0 <= idx < len(self.chat_sessions):
-            self.active_session_id = str(self.chat_sessions[idx]["id"])
-            msgs = await self.client.list_chat_messages(self.active_session_id)
-            rendered = "\n\n".join(f"{m.get('role')}: {m.get('content')}" for m in msgs) or "(empty session)"
-            self.query_one("#chat-transcript", Static).update(rendered)
+        try:
+            if lid == "feed-list" and 0 <= idx < len(self.feed_items):
+                self.selected_doc_id = str(self.feed_items[idx]["doc_id"])
+                await self._render_selected_doc()
+            elif lid == "search-list" and 0 <= idx < len(self.search_hits):
+                hit = self.search_hits[idx]
+                self.query_one("#search-detail", Static).update(
+                    f"# {hit.get('title')}\nScope: {hit.get('scope')} | ID: {hit.get('doc_id')}\n\n{hit.get('snippet', '')}"
+                )
+            elif lid == "proposals-list":
+                pending = [p for p in self.proposals if p.get("status") == "pending"] or self.proposals
+                if 0 <= idx < len(pending):
+                    self.selected_proposal_id = str(pending[idx]["id"])
+                    self._render_proposal(pending[idx])
+            elif lid == "sessions-list" and 0 <= idx < len(self.chat_sessions):
+                self.active_session_id = str(self.chat_sessions[idx]["id"])
+                msgs = await self.client.list_chat_messages(self.active_session_id)
+                rendered = "\n\n".join(f"{m.get('role')}: {m.get('content')}" for m in msgs) or "(empty session)"
+                self.query_one("#chat-transcript", Static).update(rendered)
+        except Exception as exc:
+            self._set_status(f"加载选中项失败: {exc}")

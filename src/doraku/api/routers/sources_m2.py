@@ -73,13 +73,14 @@ async def delete_platform_cookies(
     platform: str,
     c: DorakuContainer = Depends(get_container),
 ) -> dict[str, Any]:
+    norm_platform = platform.strip().lower()
     try:
-        cleared = c.cookie_store.clear_platform(platform)
+        cleared = c.cookie_store.clear_platform(norm_platform)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    if c.registry.get_source(platform) is not None:
-        await c.registry.diagnose(platform)
-    return {"platform": platform, "cleared": cleared}
+    if c.registry.get_source(norm_platform) is not None:
+        await c.registry.diagnose(norm_platform)
+    return {"platform": norm_platform, "cleared": cleared}
 
 
 @router.patch("/plugins/{plugin_id}")

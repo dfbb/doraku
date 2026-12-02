@@ -218,6 +218,10 @@ def _register_job_handlers(container: DorakuContainer) -> None:
         return {"platforms": results, "synced_count": sum(int(v.get("ingested", 0)) for v in results.values())}
 
     async def handle_active_search(ctx: JobContext) -> dict[str, Any]:
+        if ctx.payload.get("scheduled_for"):
+            enabled_map = {p["plugin_id"]: p["enabled"] for p in container.registry.list_plugins()}
+            if not enabled_map.get("active_search", True):
+                return {"skipped": True, "reason": "active_search plugin disabled"}
         raw_queries = ctx.payload.get("queries")
         custom_plans: list[SearchQueryPlan] | None = None
         if isinstance(raw_queries, list):

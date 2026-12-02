@@ -101,6 +101,14 @@ class DaemonScheduler:
                 "SELECT * FROM schedules WHERE enabled = 1 ORDER BY name"
             ).fetchall()
 
+        _ORDER = {
+            "daily_rss": 10,
+            "daily_bookmarks": 20,
+            "daily_search": 30,
+            "daily_digest": 90,
+        }
+        rows = sorted(rows, key=lambda r: (_ORDER.get(str(r["name"]), 50), str(r["name"])))
+
         for row in rows:
             name = str(row["name"])
             next_run_str = row["next_run_at"]

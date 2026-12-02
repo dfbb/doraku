@@ -126,11 +126,24 @@ class DorakuHttpClient:
     async def list_due_predictions(self) -> list[dict[str, Any]]:
         return await self._req_json("GET", "/api/v1/predictions/due")
 
-    async def review_prediction(self, pred_id: str, outcome: str, actual_result: str, notes: str = "") -> dict[str, Any]:
+    async def review_prediction(
+        self,
+        pred_id: str,
+        outcome: str,
+        actual_result: str,
+        *,
+        analysis: str = "",
+        missing_data: str = "",
+    ) -> dict[str, Any]:
         return await self._req_json(
             "POST",
             f"/api/v1/predictions/{pred_id}/review",
-            json={"outcome": outcome, "actual_result": actual_result, "notes": notes},
+            json={
+                "outcome": outcome,
+                "actual_result": actual_result,
+                "analysis": analysis or actual_result,
+                "missing_data": missing_data,
+            },
         )
 
     # --- Chat & Skills/Works ---
