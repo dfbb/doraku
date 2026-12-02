@@ -105,6 +105,31 @@ class AgentReachAdapter:
             pass
         return current
 
+    async def run_cli(self, args: list[str], *, timeout: float = 60.0) -> dict[str, Any]:
+        safe_home = self.validate_runtime_home()
+        if not self.binary_path.exists():
+            return {"returncode": 127, "stdout": "", "stderr": f"Agent-Reach binary not found at {self.binary_path}"}
+        env = dict(os.environ)
+        env["HOME"] = str(safe_home)
+        proc = await asyncio.create_subprocess_exec(
+            str(self.binary_path),
+            *args,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=env,
+        )
+        try:
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.communicate()
+            return {"returncode": 124, "stdout": "", "stderr": f"Agent-Reach timed out after {timeout}s"}
+        return {
+            "returncode": int(proc.returncode or 0),
+            "stdout": stdout.decode("utf-8", errors="replace"),
+            "stderr": stderr.decode("utf-8", errors="replace"),
+        }
+
     async def run(self, channel: str, action: str, args: list[str], *, timeout: float = 60.0) -> dict[str, Any]:
         safe_home = self.validate_runtime_home()
         if not self.binary_path.exists():
