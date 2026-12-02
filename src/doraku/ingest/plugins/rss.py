@@ -105,17 +105,21 @@ def import_opml(db: Database, xml_text: str) -> dict[str, int]:
     return {"added": added, "deduplicated": deduplicated, "total": len(feeds)}
 
 
+def _is_audio_url(url: str) -> bool:
+    return url.lower().split("?", 1)[0].split("#", 1)[0].endswith(_AUDIO_EXTS)
+
+
 def _extract_audio_url(entry: Any) -> str | None:
     for enc in entry.get("enclosures") or []:
         href = str(enc.get("href") or enc.get("url") or "")
         mime = str(enc.get("type") or "").lower()
-        if mime.startswith("audio/") or href.lower().split("?", 1)[0].endswith(_AUDIO_EXTS):
+        if mime.startswith("audio/") or _is_audio_url(href):
             return href
     for link in entry.get("links") or []:
         if link.get("rel") == "enclosure":
             href = str(link.get("href") or "")
             mime = str(link.get("type") or "").lower()
-            if mime.startswith("audio/") or href.lower().split("?", 1)[0].endswith(_AUDIO_EXTS):
+            if mime.startswith("audio/") or _is_audio_url(href):
                 return href
     return None
 
@@ -152,6 +156,8 @@ class RssSourcePlugin:
         max_per_host: int = 2,
         lookback_days: int = 7,
         max_per_feed: int = 10,
+        retry_attempts: int = 3,
+        retry_backoff_base: float = 0.5,
         client: httpx.AsyncClient | None = None,
     ) -> None:
         self.db = db
@@ -159,8 +165,50 @@ class RssSourcePlugin:
         self.max_per_host = max(1, max_per_host)
         self.lookback_days = lookback_days
         self.max_per_feed = max_per_feed
+        self.retry_attempts = max(1, retry_attempts)
+        self.retry_backoff_base = max(0.0, retry_backoff_base)
         self._client = client
         self._host_sems: dict[str, asyncio.Semaphore] = {}
+
+    async def _get_with_backoff(self, client: httpx.AsyncClient, url: str) -> httpx.Response:
+        last_exc: Exception | None = None
+        for attempt in range(self.retry_attempts):
+            try:
+                resp = await client.get(url, headers={"User-Agent": "Doraku-RSS/0.1"})
+                if resp.status_code in {429, 503} and attempt + 1 < self.retry_attempts:
+                    await asyncio.sleep(self.retry_backoff_base * (2**attempt))
+                    continue
+                if resp.status_code >= 400:
+                    raise httpx.HTTPStatusError(
+                        f"HTTP {resp.status_code}",
+                        request=resp.request,
+                        response=resp,
+                    )
+                return resp
+            except httpx.TransportError as exc:
+                last_exc = exc
+                if attempt + 1 < self.retry_attempts:
+                    await asyncio.sleep(self.retry_backoff_base * (2**attempt))
+                    continue
+                raise
+        assert last_exc is not None
+        raise last_exc
+
+    def commit_source_cursor(self, source_id: str, cursor_value: str) -> None:
+        if not source_id or not cursor_value:
+            return
+        now = _utc_now_iso()
+        with self.db.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO source_cursors(source_id, cursor_value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(source_id) DO UPDATE SET
+                    cursor_value = excluded.cursor_value,
+                    updated_at = excluded.updated_at
+                """,
+                (source_id, cursor_value, now),
+            )
 
     def _semaphore_for(self, url: str) -> asyncio.Semaphore:
         host = (urlsplit(url).netloc or "default").lower()
@@ -189,20 +237,26 @@ class RssSourcePlugin:
         client: httpx.AsyncClient,
         source_row: dict[str, Any],
         cutoff: datetime,
+        *,
+        respect_cursor: bool = False,
     ) -> tuple[list[ItemRef], dict[str, Any] | None]:
         url = str(source_row["url"])
         source_id = str(source_row["id"])
         now = _utc_now_iso()
 
+        saved_cursor = ""
+        if respect_cursor:
+            with self.db.connect() as conn:
+                cur_row = conn.execute(
+                    "SELECT cursor_value FROM source_cursors WHERE source_id = ?",
+                    (source_id,),
+                ).fetchone()
+                if cur_row:
+                    saved_cursor = str(cur_row["cursor_value"] or "")
+
         async with self._semaphore_for(url):
             try:
-                resp = await client.get(url, headers={"User-Agent": "Doraku-RSS/0.1"})
-                if resp.status_code >= 400:
-                    raise httpx.HTTPStatusError(
-                        f"HTTP {resp.status_code}",
-                        request=resp.request,
-                        response=resp,
-                    )
+                resp = await self._get_with_backoff(client, url)
                 xml_body = resp.text
             except Exception as exc:
                 err_msg = str(exc)
@@ -236,12 +290,14 @@ class RssSourcePlugin:
         for entry in entries:
             if len(items) >= self.max_per_feed:
                 break
-            pub_dt = _entry_published_dt(entry)
-            if pub_dt is not None and pub_dt < cutoff:
-                continue
             link = str(entry.get("link") or "").strip()
             title = str(entry.get("title") or link or "Untitled").strip()
             ext_id = str(entry.get("id") or entry.get("guid") or link or title)
+            if saved_cursor and ext_id == saved_cursor:
+                break
+            pub_dt = _entry_published_dt(entry)
+            if pub_dt is not None and pub_dt < cutoff:
+                continue
 
             raw_summary = ""
             if entry.get("content"):
@@ -250,7 +306,7 @@ class RssSourcePlugin:
                 raw_summary = str(entry.get("summary") or entry.get("description") or "")
             clean_summary = _html_to_text(raw_summary)
 
-            audio_url = _extract_audio_url(entry)
+            audio_url = _extract_audio_url(entry) or (link if _is_audio_url(link) else None)
             meta: dict[str, Any] = {"feed_name": str(source_row["name"])}
             if audio_url:
                 meta["audio_url"] = audio_url
@@ -274,27 +330,31 @@ class RssSourcePlugin:
                 "UPDATE sources SET health_status = 'healthy', last_error = '', last_synced_at = ?, updated_at = ? WHERE id = ?",
                 (now, now, source_id),
             )
-            if items:
-                conn.execute(
-                    """
-                    INSERT INTO source_cursors(source_id, cursor_value, updated_at)
-                    VALUES (?, ?, ?)
-                    ON CONFLICT(source_id) DO UPDATE SET
-                        cursor_value = excluded.cursor_value,
-                        updated_at = excluded.updated_at
-                    """,
-                    (source_id, items[0].external_id, now),
-                )
         return items, None
 
-    async def list_new_items(self, cursor: str | None) -> ListResult:
+    async def list_new_items(
+        self,
+        cursor: str | None,
+        *,
+        source_ids: list[str] | None = None,
+    ) -> ListResult:
         with self.db.connect() as conn:
-            sources = [
-                dict(r)
-                for r in conn.execute(
-                    "SELECT * FROM sources WHERE plugin_id = 'rss' AND enabled = 1 ORDER BY id"
-                ).fetchall()
-            ]
+            if source_ids:
+                placeholders = ",".join("?" for _ in source_ids)
+                sources = [
+                    dict(r)
+                    for r in conn.execute(
+                        f"SELECT * FROM sources WHERE plugin_id = 'rss' AND enabled = 1 AND id IN ({placeholders}) ORDER BY id",
+                        tuple(source_ids),
+                    ).fetchall()
+                ]
+            else:
+                sources = [
+                    dict(r)
+                    for r in conn.execute(
+                        "SELECT * FROM sources WHERE plugin_id = 'rss' AND enabled = 1 ORDER BY id"
+                    ).fetchall()
+                ]
         if not sources:
             return ListResult(outcome=SyncOutcome.ZERO_NEW, items=[], next_cursor=cursor, errors=[])
 
@@ -302,7 +362,10 @@ class RssSourcePlugin:
         owns_client = self._client is None
         client = self._client or httpx.AsyncClient(follow_redirects=True, timeout=15.0)
         try:
-            tasks = [self._poll_single_feed(client, src, cutoff) for src in sources]
+            tasks = [
+                self._poll_single_feed(client, src, cutoff, respect_cursor=cursor is not None)
+                for src in sources
+            ]
             results = await asyncio.gather(*tasks)
         finally:
             if owns_client:
@@ -335,9 +398,9 @@ class RssSourcePlugin:
         )
 
     async def fetch_item_content(self, item: ItemRef) -> FetchedContent:
-        # Podcasts: keep show notes + audio URL metadata; NEVER download audio binary.
-        if item.metadata.get("is_podcast"):
-            audio_url = item.metadata.get("audio_url", "")
+        # Podcasts or direct audio links: keep show notes + audio URL metadata; NEVER download audio binary.
+        if item.metadata.get("is_podcast") or _is_audio_url(item.url):
+            audio_url = str(item.metadata.get("audio_url") or item.url)
             body_parts = [item.summary.strip()] if item.summary.strip() else []
             if audio_url:
                 body_parts.append(f"Audio URL: {audio_url}")
@@ -348,7 +411,7 @@ class RssSourcePlugin:
                 canonical_url=canonicalize_url(item.url),
                 author=item.author,
                 published_at=item.published_at,
-                metadata=dict(item.metadata),
+                metadata={**dict(item.metadata), "is_podcast": True, "audio_url": audio_url},
             )
 
         if len(item.summary.strip()) >= 500 or not item.url:
@@ -366,8 +429,7 @@ class RssSourcePlugin:
         client = self._client or httpx.AsyncClient(follow_redirects=True, timeout=15.0)
         try:
             async with self._semaphore_for(item.url):
-                resp = await client.get(item.url, headers={"User-Agent": "Doraku-RSS/0.1"})
-                resp.raise_for_status()
+                resp = await self._get_with_backoff(client, item.url)
                 html = resp.text
         except Exception as exc:
             if item.summary.strip():

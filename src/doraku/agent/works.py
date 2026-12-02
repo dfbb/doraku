@@ -59,12 +59,25 @@ class WorkService:
         *,
         default_provider: str = "sudocode-claude",
         default_model: str = "claude-sonnet-5-5",
+        model_providers: dict[str, str] | None = None,
     ) -> None:
         self.coord = coord
         self.pi_factory = pi_factory
         self.logger = logger
         self.default_provider = default_provider
         self.default_model = default_model
+        self.model_providers = dict(model_providers or {})
+
+    def _resolve_provider(self, chosen_model: str, explicit_provider: str | None = None) -> str:
+        if explicit_provider:
+            return explicit_provider
+        if chosen_model in self.model_providers:
+            return self.model_providers[chosen_model]
+        if chosen_model.startswith("gpt-"):
+            return "sudocode-gpt"
+        if chosen_model.startswith("claude-"):
+            return "sudocode-claude"
+        return self.default_provider
 
     def _load_skill_text(self, skill_name: str) -> str:
         p = self.coord.vault_dir / "skills" / skill_name / "SKILL.md"
@@ -160,8 +173,10 @@ class WorkService:
             + (f"\n\n--- VIEWPOINTS ---\n{vp_ctx}" if vp_ctx else "")
         )
 
+        chosen_model = model or self.default_model
+        chosen_provider = self._resolve_provider(chosen_model, provider)
         client = self.pi_factory(sandbox)
-        await client.start(provider or self.default_provider, model or self.default_model)
+        await client.start(chosen_provider, chosen_model)
         try:
             async for ev in client.prompt(prompt):
                 if ev.type == "delta":
@@ -316,6 +331,13 @@ class WorkService:
         model: str | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         work = self.get_work(work_id)
+        if work["status"] == "finalized":
+            yield {
+                "type": "error",
+                "work_id": work_id,
+                "error": f"Work {work_id} is finalized and cannot be re-exported",
+            }
+            return
         skill_name = work["skill_name"] or "speech-ppt"
         staging_dir = self.coord.runtime_dir / "staging" / f"reexport-{new_id('')}"
         staging_dir.mkdir(parents=True, exist_ok=True)
@@ -337,9 +359,11 @@ class WorkService:
             + (f"\n\n--- SKILL ({skill_name}) ---\n{skill_text}" if skill_text else "")
         )
 
+        chosen_model = model or self.default_model
+        chosen_provider = self._resolve_provider(chosen_model, provider)
         client = self.pi_factory(sandbox)
         try:
-            await client.start(provider or self.default_provider, model or self.default_model)
+            await client.start(chosen_provider, chosen_model)
             async for ev in client.prompt(prompt):
                 if ev.type == "delta":
                     yield {"type": "delta", "work_id": work_id, "delta": ev.payload.get("delta", "")}

@@ -5,6 +5,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from doraku.config import local_today
 from doraku.storage.coordinator import StorageCoordinator
 from doraku.storage.markdown import parse_markdown_file
 
@@ -35,8 +36,9 @@ async def build_today_recommendations(
     limit: int = 20,
     max_per_topic: int = 4,
     rec_date: date | None = None,
+    timezone_name: str = "Asia/Shanghai",
 ) -> list[dict[str, Any]]:
-    today_str = (rec_date or datetime.now(timezone.utc).date()).isoformat()
+    today_str = (rec_date or local_today(timezone_name)).isoformat()
     focus_text = _load_focus_text(coord)
 
     with coord.db.connect() as conn:

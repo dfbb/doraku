@@ -30,7 +30,7 @@ def test_systemd_unit_generation_and_doctor_report(tmp_path: Path):
         vault_dir=tmp_path / "vault",
         runtime_dir=tmp_path / "rt",
     )
-    assert f"ExecStart={repo_root / 'scripts' / 'doraku-ctl.sh'} serve" in unit
+    assert f'ExecStart="{repo_root / "scripts" / "doraku-ctl.sh"}" serve' in unit
     assert "Restart=on-failure" in unit
     assert str(tmp_path / "vault") in unit
 

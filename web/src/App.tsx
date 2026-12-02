@@ -29,6 +29,7 @@ export function App() {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [quoteTarget, setQuoteTarget] = useState<{ docId: string; anchor: string } | null>(null);
   const [wikiTab, setWikiTab] = useState<"pages" | "proposals" | "viewpoints">("pages");
+  const [wikiPageTarget, setWikiPageTarget] = useState<string | null>(null);
   const [discussSeed, setDiscussSeed] = useState<{ docId: string; title: string } | null>(null);
 
   function navigate(next: RouteKey) {
@@ -118,12 +119,26 @@ export function App() {
               setWikiTab("proposals");
               navigate("wiki");
             }}
+            onOpenWikiPage={(relPath) => {
+              setWikiTab("pages");
+              setWikiPageTarget(relPath);
+              navigate("wiki");
+            }}
           />
         )}
         {route === "wiki" && (
-          <WikiWorkspacePage initialTab={wikiTab} onOpenQuote={openQuoteInReader} />
+          <WikiWorkspacePage
+            initialTab={wikiTab}
+            initialPagePath={wikiPageTarget}
+            onOpenQuote={openQuoteInReader}
+          />
         )}
-        {route === "studio" && <StudioPage seedDiscussDoc={discussSeed} />}
+        {route === "studio" && (
+          <StudioPage
+            seedDiscussDoc={discussSeed}
+            onConsumeSeed={() => setDiscussSeed(null)}
+          />
+        )}
         {route === "onboarding" && <OnboardingPage onOpenQuote={openQuoteInReader} />}
       </main>
 

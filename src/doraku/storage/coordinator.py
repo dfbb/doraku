@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import fcntl
 import hashlib
+import json
 import os
 import re
 import threading
@@ -308,6 +309,18 @@ class StorageCoordinator:
             self._record_sync_stamp(norm_rel, abs_path, file_sha, rendered)
             return abs_path
 
+    @staticmethod
+    def _classify_wiki_path(norm_rel: str) -> tuple[str, str]:
+        if norm_rel.startswith("wiki/me/"):
+            return "me", "wiki/me"
+        if norm_rel.startswith("wiki/proposals/"):
+            return "proposal", "wiki/proposals"
+        if norm_rel.startswith("wiki/topics/"):
+            return "topic", "wiki/topics"
+        if norm_rel.startswith("skills/"):
+            return "skill", "skills"
+        return "wiki", "wiki"
+
     def save_wiki_page(
         self,
         rel_path: str,
@@ -336,21 +349,7 @@ class StorageCoordinator:
             title = str(frontmatter.get("title") or Path(norm_rel).stem)
             status = str(frontmatter.get("status") or "active")
 
-            if norm_rel.startswith("wiki/me/"):
-                page_type = "me"
-                fts_scope = "wiki/me"
-            elif norm_rel.startswith("wiki/proposals/"):
-                page_type = "proposal"
-                fts_scope = "wiki/proposals"
-            elif norm_rel.startswith("wiki/topics/"):
-                page_type = "topic"
-                fts_scope = "wiki/topics"
-            elif norm_rel.startswith("skills/"):
-                page_type = "skill"
-                fts_scope = "skills"
-            else:
-                page_type = "wiki"
-                fts_scope = "wiki"
+            page_type, fts_scope = self._classify_wiki_path(norm_rel)
 
             refs = self.extract_citations(body)
             with self.db.connect() as conn:
@@ -472,16 +471,58 @@ class StorageCoordinator:
                     page_id = str(fm.get("id") or Path(rel_path).stem)
                     title = str(fm.get("title") or Path(rel_path).stem)
                     status = str(fm.get("status") or "active")
-                    fts_scope = "wiki/me" if rel_path.startswith("wiki/me/") else "wiki"
+                    page_type, fts_scope = self._classify_wiki_path(rel_path)
                     with self.db.connect() as conn:
                         conn.execute(
                             """
                             UPDATE wiki_pages
-                            SET title = ?, status = ?, content_hash = ?, updated_at = ?
+                            SET page_id = ?, page_type = ?, title = ?, status = ?, content_hash = ?, updated_at = ?
                             WHERE rel_path = ?
                             """,
-                            (title, status, disk_sha, now, rel_path),
+                            (page_id, page_type, title, status, disk_sha, now, rel_path),
                         )
+                        conn.execute("DELETE FROM search_fts WHERE doc_id = ? AND scope != 'raw'", (page_id,))
+                        if rel_path.startswith("wiki/me/viewpoints/"):
+                            cur_ver = int(fm.get("current_version") or 1)
+                            conn.execute(
+                                "UPDATE viewpoints SET title = ?, current_version = ?, status = ?, updated_at = ? WHERE id = ? OR rel_path = ?",
+                                (title, cur_ver, status, now, page_id, rel_path),
+                            )
+                            for v in fm.get("versions") or []:
+                                if isinstance(v, dict) and v.get("version"):
+                                    conn.execute(
+                                        """
+                                        INSERT INTO viewpoint_versions(
+                                            viewpoint_id, version, statement, conditions, effective_from,
+                                            revision_reason, trigger_proposal_id, evidence_refs_json, created_at
+                                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                        ON CONFLICT(viewpoint_id, version) DO UPDATE SET
+                                            statement = excluded.statement,
+                                            conditions = excluded.conditions,
+                                            revision_reason = excluded.revision_reason
+                                        """,
+                                        (
+                                            page_id,
+                                            int(v["version"]),
+                                            str(v.get("statement") or ""),
+                                            str(v.get("conditions") or ""),
+                                            str(v.get("effective_from") or ""),
+                                            str(v.get("revision_reason") or ""),
+                                            v.get("trigger_proposal_id"),
+                                            json.dumps(v.get("evidence_refs") or [], ensure_ascii=False),
+                                            now,
+                                        ),
+                                    )
+                        elif rel_path.startswith("wiki/me/predictions/"):
+                            conn.execute(
+                                "UPDATE predictions SET title = ?, deadline = COALESCE(?, deadline), review_status = ?, updated_at = ? WHERE id = ? OR rel_path = ?",
+                                (title, fm.get("deadline"), str(fm.get("review_status") or status), now, page_id, rel_path),
+                            )
+                        elif rel_path.startswith("wiki/proposals/"):
+                            conn.execute(
+                                "UPDATE proposals SET title = ?, status = ?, updated_at = ? WHERE id = ? OR rel_path = ?",
+                                (title, status, now, page_id, rel_path),
+                            )
                     self.db.upsert_search_fts(page_id, fts_scope, title, body)
 
                 self._record_sync_stamp(rel_path, abs_path, disk_sha, disk_text)

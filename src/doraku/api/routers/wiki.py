@@ -53,14 +53,18 @@ async def get_wiki_page(
     if not abs_path.exists():
         raise HTTPException(status_code=404, detail=f"Wiki page not found: {norm_rel}")
     parsed = parse_markdown_file(abs_path)
-    with c.db.connect() as conn:
-        backlinks = [
-            dict(r)
-            for r in conn.execute(
-                "SELECT from_rel_path, target_ref FROM page_links WHERE target_ref LIKE ?",
-                (f"{parsed.frontmatter.get('id', '')}%",),
-            ).fetchall()
-        ]
+    page_id = str(parsed.frontmatter.get("id") or "").strip()
+    backlinks: list[dict[str, Any]] = []
+    if page_id:
+        escaped_id = page_id.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        with c.db.connect() as conn:
+            backlinks = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT from_rel_path, target_ref FROM page_links WHERE target_ref LIKE ? ESCAPE '\\'",
+                    (f"{escaped_id}%",),
+                ).fetchall()
+            ]
     return {
         "path": norm_rel,
         "frontmatter": parsed.frontmatter,
@@ -78,6 +82,11 @@ async def put_wiki_page(
         norm_rel, abs_path = c.coord._resolve_in_vault(payload.path)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not (norm_rel.startswith("wiki/") or norm_rel.startswith("skills/")):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Wiki page edits are restricted to wiki/ or skills/ paths: {norm_rel}",
+        )
 
     existing_fm: dict[str, Any] = (
         dict(parse_markdown_file(abs_path).frontmatter) if abs_path.exists() else {}
@@ -136,9 +145,30 @@ async def get_document_detail(
                 (doc_id,),
             ).fetchall()
         ]
+        related_topics = [
+            dict(t)
+            for t in conn.execute(
+                """
+                SELECT DISTINCT wp.rel_path, wp.title
+                FROM page_links pl
+                JOIN wiki_pages wp ON wp.rel_path = pl.from_rel_path
+                WHERE pl.target_doc_id = ? AND wp.page_type IN ('topic', 'me')
+                ORDER BY wp.updated_at DESC
+                LIMIT 10
+                """,
+                (doc_id,),
+            ).fetchall()
+        ]
 
     abs_path = c.coord.vault_dir / str(doc["rel_path"])
     body = parse_markdown_file(abs_path).body if abs_path.exists() else ""
+    body_lines = body.replace("\r\n", "\n").split("\n")
+    for blk in blocks:
+        s_line = max(1, int(blk.get("start_line") or 1))
+        e_line = max(s_line, int(blk.get("end_line") or s_line))
+        full_para = "\n".join(body_lines[s_line - 1 : e_line]).strip()
+        blk["text"] = full_para or str(blk.get("snippet") or "")
+
     return {
         **dict(doc),
         "body": body,
@@ -146,6 +176,7 @@ async def get_document_detail(
         "blocks": blocks,
         "rating": dict(rating) if rating else None,
         "discoveries": discoveries,
+        "related_topics": related_topics,
     }
 
 

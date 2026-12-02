@@ -14,7 +14,9 @@ _DATE_4_RE = re.compile(r"^(20\d{2})[-_\s]+(.+)$")
 
 _STANDALONE_TS_RE = re.compile(r"^\s*(?:(\d{1,2})[:：])?(\d{1,2})[:：](\d{2})\s*$")
 _INLINE_TS_RE = re.compile(r"[（(\[](?:(\d{1,2})[:：])?(\d{1,2})[:：](\d{2})[）)\]]")
-_SPEAKER_RE = re.compile(r"^([^\s:：#>]{1,20})[:：]\s*(.*)$")
+_LEADING_TS_RE = re.compile(r"^(?:[（(\[]?(?:(\d{1,2})[:：])?(\d{1,2})[:：](\d{2})[）)\]]?\s*)+")
+_NON_SPEAKER_PREFIX_RE = re.compile(r"^(?:!\[|<https?://|https?://|ftp://|data:|\[[^\]]+\]\()", re.IGNORECASE)
+_SPEAKER_RE = re.compile(r"^([^\s:：#>\[\]()<>!/]{1,20})[:：]\s*(.*)$")
 _QUOTED_PREFIX_RE = re.compile(r"^(?:>\s*|(?:引用|转引|摘录)[:：]\s*)")
 _SAFE_SKILL_SLUG_RE = re.compile(r"[/\\\x00:*?\"<>|\s]+")
 
@@ -101,8 +103,9 @@ def parse_interview_blocks(text: str, owner_names: list[str]) -> list[BlockRecor
             role = "quoted"
             speaker_name = None
         else:
-            sp_m = _SPEAKER_RE.match(para_text)
-            if sp_m and sp_m.group(1).lower() not in {"http", "https", "ftp"}:
+            speaker_probe = _LEADING_TS_RE.sub("", para_text).lstrip()
+            sp_m = None if _NON_SPEAKER_PREFIX_RE.match(speaker_probe) else _SPEAKER_RE.match(speaker_probe)
+            if sp_m and sp_m.group(1).lower() not in {"http", "https", "ftp", "data", "mailto"}:
                 candidate = sp_m.group(1).strip()
                 speaker_name = candidate
                 role = "self" if candidate.lower() in normalized_owners else "interviewer"

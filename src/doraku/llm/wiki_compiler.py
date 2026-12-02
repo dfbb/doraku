@@ -71,10 +71,10 @@ async def compile_documents_incrementally(
         if cached is not None:
             reused_count += 1
             data = json.loads(str(cached["extracted_json"]))
-            # Only recompile if the topic page does not exist yet
+            compiled_topics = set(data.get("compiled_topics") or [])
             for topic in data.get("topics") or []:
                 slug = _safe_topic_slug(str(topic))
-                if not (coord.vault_dir / "wiki" / "topics" / f"{slug}.md").exists():
+                if slug not in compiled_topics or not (coord.vault_dir / "wiki" / "topics" / f"{slug}.md").exists():
                     affected_topics.add(slug)
             continue
 
@@ -107,6 +107,7 @@ async def compile_documents_incrementally(
             "doc_id": doc_id,
             "version": version,
             "topics": norm_topics,
+            "compiled_topics": [],
             "key_facts": extracted.key_facts,
             "summary": extracted.summary,
         }
@@ -126,16 +127,16 @@ async def compile_documents_incrementally(
     updated_pages: list[str] = []
     if affected_topics:
         with coord.db.connect() as conn:
-            all_snaps = [
-                json.loads(str(r["extracted_json"]))
-                for r in conn.execute("SELECT extracted_json FROM extraction_snapshots ORDER BY id ASC").fetchall()
-            ]
+            snap_rows = conn.execute("SELECT id, extracted_json FROM extraction_snapshots ORDER BY id ASC").fetchall()
+            all_snaps = [(int(r["id"]), json.loads(str(r["extracted_json"]))) for r in snap_rows]
 
         for slug in sorted(affected_topics):
             topic_facts: list[str] = []
-            for snap in all_snaps:
+            matching_snap_ids: list[int] = []
+            for snap_id, snap in all_snaps:
                 if slug in (snap.get("topics") or []):
                     topic_facts.extend(snap.get("key_facts") or [])
+                    matching_snap_ids.append(snap_id)
             if not topic_facts:
                 continue
 
@@ -162,6 +163,17 @@ async def compile_documents_incrementally(
                 validate_refs=True,
                 log_event=("compile", compiled.title),
             )
+            with coord.db.connect() as conn:
+                for snap_id, snap in all_snaps:
+                    if snap_id in matching_snap_ids:
+                        comp_list = list(snap.get("compiled_topics") or [])
+                        if slug not in comp_list:
+                            comp_list.append(slug)
+                            snap["compiled_topics"] = comp_list
+                            conn.execute(
+                                "UPDATE extraction_snapshots SET extracted_json = ? WHERE id = ?",
+                                (json.dumps(snap, ensure_ascii=False), snap_id),
+                            )
             updated_pages.append(existing_rel)
 
         coord.rebuild_index_md()

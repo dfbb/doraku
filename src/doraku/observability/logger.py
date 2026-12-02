@@ -35,6 +35,7 @@ _DROP_PRIVATE_KEYS = frozenset(
 _INLINE_SECRET_PATTERNS = (
     re.compile(r"(Bearer\s+)[^\s\"',;]+", re.IGNORECASE),
     re.compile(r"\bsk-[A-Za-z0-9_\-]{4,}\b"),
+    re.compile(r"((?:set-)?cookie\s*:\s*)[^\r\n\"']+", re.IGNORECASE),
     re.compile(r"((?:cookie|token|api[_-]?key|password|secret)\s*[=:]\s*)[^\s\"',;]+", re.IGNORECASE),
 )
 
@@ -43,9 +44,8 @@ _LOG_FILE_RE = re.compile(r"^doraku-(\d{4}-\d{2}-\d{2})\.jsonl(?:\.(\d+))?$")
 
 def _redact_string(text: str) -> str:
     out = text
-    out = _INLINE_SECRET_PATTERNS[0].sub(r"\1[REDACTED]", out)
-    out = _INLINE_SECRET_PATTERNS[1].sub("[REDACTED]", out)
-    out = _INLINE_SECRET_PATTERNS[2].sub(r"\1[REDACTED]", out)
+    for pat in _INLINE_SECRET_PATTERNS:
+        out = pat.sub(r"\1[REDACTED]" if pat.groups else "[REDACTED]", out)
     return out
 
 

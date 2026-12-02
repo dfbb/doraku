@@ -48,9 +48,10 @@ interface AffectedWork {
 
 interface StudioPageProps {
   seedDiscussDoc?: { docId: string; title: string } | null;
+  onConsumeSeed?: () => void;
 }
 
-export function StudioPage({ seedDiscussDoc }: StudioPageProps) {
+export function StudioPage({ seedDiscussDoc, onConsumeSeed }: StudioPageProps) {
   const [sessions, setSessions] = useState<ChatSession[]>([]);
   const [activeSessionId, setActiveSessionId] = useState("");
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -96,10 +97,12 @@ export function StudioPage({ seedDiscussDoc }: StudioPageProps) {
 
   useEffect(() => {
     if (!seedDiscussDoc) return;
+    const seed = seedDiscussDoc;
+    onConsumeSeed?.();
     void (async () => {
       const created = await apiClient.post<ChatSession>("/api/v1/chat/sessions", {
-        title: `研讨：${seedDiscussDoc.title}`,
-        context_refs: [{ type: "document", id: seedDiscussDoc.docId }],
+        title: `研讨：${seed.title}`,
+        context_refs: [{ type: "document", id: seed.docId }],
         model: selectedModel,
       });
       await loadAll();
@@ -131,9 +134,13 @@ export function StudioPage({ seedDiscussDoc }: StudioPageProps) {
     if (!chatInput.trim()) return;
     let sid = activeSessionId;
     if (!sid) {
+      const refs = selectedVpIds.map((id) => {
+        const vp = viewpoints.find((v) => v.id === id);
+        return { type: "viewpoint", id, version: vp?.current_version ?? 1 };
+      });
       const created = await apiClient.post<ChatSession>("/api/v1/chat/sessions", {
         title: chatInput.slice(0, 20),
-        context_refs: [],
+        context_refs: refs,
         model: selectedModel,
       });
       sid = created.id;
@@ -488,9 +495,11 @@ export function StudioPage({ seedDiscussDoc }: StudioPageProps) {
                 )}
                 {activeWork.work_type === "ppt" && (
                   <>
-                    <button type="button" className="btn-primary" onClick={() => void handleReexportPptx()}>
-                      Pi 重新导出 PPTX
-                    </button>
+                    {activeWork.status !== "finalized" && (
+                      <button type="button" className="btn-primary" onClick={() => void handleReexportPptx()}>
+                        Pi 重新导出 PPTX
+                      </button>
+                    )}
                     {activeWork.pptx_path && (
                       <a
                         className="link-action"

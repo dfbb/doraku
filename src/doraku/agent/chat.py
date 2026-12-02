@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import AsyncIterator, Callable
 from datetime import datetime, timezone
 from typing import Any
@@ -10,6 +11,8 @@ from doraku.observability.logger import StructuredLogger
 from doraku.storage.coordinator import StorageCoordinator
 from doraku.storage.db import Database
 from doraku.storage.markdown import new_id
+
+_SAFE_REF_ID_RE = re.compile(r"^[A-Za-z0-9_\-\u4e00-\u9fff]+$")
 
 
 def _utc_now_iso() -> str:
@@ -26,6 +29,7 @@ class ChatService:
         *,
         default_provider: str = "sudocode-claude",
         default_model: str = "claude-sonnet-5-5",
+        model_providers: dict[str, str] | None = None,
     ) -> None:
         self.coord = coord
         self.db = db
@@ -33,6 +37,18 @@ class ChatService:
         self.logger = logger
         self.default_provider = default_provider
         self.default_model = default_model
+        self.model_providers = dict(model_providers or {})
+
+    def _resolve_provider(self, chosen_model: str, explicit_provider: str | None = None) -> str:
+        if explicit_provider:
+            return explicit_provider
+        if chosen_model in self.model_providers:
+            return self.model_providers[chosen_model]
+        if chosen_model.startswith("gpt-"):
+            return "sudocode-gpt"
+        if chosen_model.startswith("claude-"):
+            return "sudocode-claude"
+        return self.default_provider
 
     def create_session(
         self,
@@ -117,22 +133,39 @@ class ChatService:
 
     def _build_context_block(self, context_refs: list[dict[str, Any]]) -> str:
         snippets: list[str] = []
+        vp_root = (self.coord.vault_dir / "wiki" / "me" / "viewpoints").resolve()
+        topic_root = (self.coord.vault_dir / "wiki" / "topics").resolve()
         for ref in context_refs:
             ref_type = str(ref.get("type") or "")
-            ref_id = str(ref.get("id") or "")
-            if ref_type == "viewpoint" and ref_id:
-                p = self.coord.vault_dir / "wiki" / "me" / "viewpoints" / f"{ref_id}.md"
-                if p.exists():
+            ref_id = str(ref.get("id") or "").strip()
+            if not ref_id:
+                continue
+            if ref_type == "viewpoint":
+                if not _SAFE_REF_ID_RE.match(ref_id):
+                    continue
+                try:
+                    _, p = self.coord._resolve_in_vault(f"wiki/me/viewpoints/{ref_id}.md")
+                except ValueError:
+                    continue
+                if vp_root in p.parents and p.exists():
                     snippets.append(f"[Viewpoint {ref_id}]\n{p.read_text(encoding='utf-8')[:2500]}")
-            elif ref_type == "topic" and ref_id:
-                p = self.coord.vault_dir / "wiki" / "topics" / f"{ref_id}.md"
-                if p.exists():
+            elif ref_type == "topic":
+                if not _SAFE_REF_ID_RE.match(ref_id):
+                    continue
+                try:
+                    _, p = self.coord._resolve_in_vault(f"wiki/topics/{ref_id}.md")
+                except ValueError:
+                    continue
+                if topic_root in p.parents and p.exists():
                     snippets.append(f"[Topic {ref_id}]\n{p.read_text(encoding='utf-8')[:2500]}")
-            elif ref_type == "document" and ref_id:
+            elif ref_type == "document":
                 with self.db.connect() as conn:
                     doc = conn.execute("SELECT rel_path FROM documents WHERE id = ?", (ref_id,)).fetchone()
                 if doc:
-                    p = self.coord.vault_dir / str(doc["rel_path"])
+                    try:
+                        _, p = self.coord._resolve_in_vault(str(doc["rel_path"]))
+                    except ValueError:
+                        continue
                     if p.exists():
                         snippets.append(f"[Document {ref_id}]\n{p.read_text(encoding='utf-8')[:2500]}")
         return "\n\n".join(snippets)
@@ -146,6 +179,7 @@ class ChatService:
         provider: str | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         session = self.get_session(session_id)
+        prior_messages = self.get_messages(session_id)[-12:]
         now = _utc_now_iso()
         user_msg_id = new_id("msg_")
         with self.db.connect() as conn:
@@ -166,16 +200,23 @@ class ChatService:
         sandbox = PiSandboxPolicy(self.coord.vault_dir, staging_dir)
 
         ctx_block = self._build_context_block(session["context_refs"])
+        history_block = ""
+        if prior_messages:
+            hist_lines = [
+                f"{'User' if m['role'] == 'user' else 'Assistant'}: {str(m['content'])[:1200]}"
+                for m in prior_messages
+            ]
+            history_block = "\nConversation History:\n" + "\n".join(hist_lines) + "\n"
+
         full_prompt = (
-            f"Read-only research Q&A. Cite real evidence as [[doc_id@vN#anchor]].\n"
+            "Read-only research Q&A. Cite real evidence as [[doc_id@vN#anchor]].\n"
             + (f"\nBound Context:\n{ctx_block}\n" if ctx_block else "")
+            + history_block
             + f"\nUser Question:\n{text}"
         )
 
         chosen_model = model or session["model"] or self.default_model
-        chosen_provider = provider or (
-            "sudocode-gpt" if chosen_model.startswith("gpt-") else self.default_provider
-        )
+        chosen_provider = self._resolve_provider(chosen_model, provider)
         client = self.pi_factory(sandbox)
         chunks: list[str] = []
         await client.start(chosen_provider, chosen_model)

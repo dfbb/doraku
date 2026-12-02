@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import secrets
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
@@ -58,15 +59,29 @@ async def patch_config_endpoint(
     if body.owner_names is not None:
         c.cfg.owner_names = body.owner_names
     if body.timezone is not None:
+        try:
+            new_tz = ZoneInfo(body.timezone)
+        except ZoneInfoNotFoundError as exc:
+            raise HTTPException(status_code=400, detail=f"Unknown timezone: {body.timezone}") from exc
         c.cfg.timezone = body.timezone
+        c.scheduler.timezone_name = body.timezone
+        c.scheduler.tz = new_tz
     if body.daily_schedule_hour is not None:
         c.cfg.daily_schedule_hour = body.daily_schedule_hour
+        c.scheduler.daily_hour = body.daily_schedule_hour
     if body.daily_schedule_minute is not None:
         c.cfg.daily_schedule_minute = body.daily_schedule_minute
+        c.scheduler.daily_minute = body.daily_schedule_minute
     if body.strong_default_model is not None:
         if body.strong_default_model not in c.cfg.strong_models:
             raise HTTPException(status_code=400, detail=f"Unknown strong model: {body.strong_default_model}")
         c.cfg.strong_default_model = body.strong_default_model
+        ep = c.cfg.strong_models[body.strong_default_model]
+        provider = ep.provider_name or ("sudocode-gpt" if body.strong_default_model.startswith("gpt-") else "sudocode-claude")
+        c.work_service.default_model = body.strong_default_model
+        c.work_service.default_provider = provider
+        c.chat_service.default_model = body.strong_default_model
+        c.chat_service.default_provider = provider
     save_config(c.cfg)
     return c.cfg.model_dump(mode="json")
 

@@ -14,6 +14,7 @@ from doraku.llm.proposals import (
     list_due_predictions,
     review_prediction,
 )
+from doraku.storage.coordinator import CitationValidationError
 
 router = APIRouter(prefix="/api/v1", tags=["proposals"], dependencies=[Depends(require_auth)])
 
@@ -93,6 +94,11 @@ async def act_on_proposal(
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except CitationValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except ValueError as exc:
+        status_code = 409 if "already" in str(exc).lower() else 400
+        raise HTTPException(status_code=status_code, detail=str(exc)) from exc
 
 
 @router.get("/viewpoints")
@@ -160,7 +166,7 @@ async def get_viewpoint_affected_works(
 
 @router.get("/predictions/due")
 async def get_due_predictions_endpoint(c: DorakuContainer = Depends(get_container)) -> list[dict[str, Any]]:
-    return list_due_predictions(c.db)
+    return list_due_predictions(c.db, timezone_name=c.cfg.timezone)
 
 
 @router.post("/predictions/{pred_id}/review")

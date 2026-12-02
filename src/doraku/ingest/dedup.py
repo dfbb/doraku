@@ -94,32 +94,33 @@ def _append_discovery(
     origin_ref: str,
     collector_note: str,
 ) -> None:
-    now = _utc_now_iso()
-    with coord.db.connect() as conn:
-        conn.execute(
-            """
-            INSERT INTO discoveries(doc_id, channel, discovered_at, origin_ref, collector_note)
-            VALUES (?, ?, ?, ?, ?)
-            """,
-            (doc_id, channel, now, origin_ref, collector_note),
-        )
-    abs_path = coord.vault_dir / rel_path
-    if abs_path.exists():
-        parsed = parse_markdown_file(abs_path)
-        fm = dict(parsed.frontmatter)
-        disc_list = list(fm.get("discoveries") or [])
-        disc_list.append(
-            {
-                "channel": channel,
-                "discovered_at": now,
-                "origin_ref": origin_ref,
-                "collector_note": collector_note,
-            }
-        )
-        fm["discoveries"] = disc_list
-        rendered = dump_markdown(fm, parsed.body)
-        sha = atomic_write_text(abs_path, rendered)
-        coord._record_sync_stamp(rel_path, abs_path, sha, rendered)
+    with coord._thread_lock:
+        now = _utc_now_iso()
+        with coord.db.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO discoveries(doc_id, channel, discovered_at, origin_ref, collector_note)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (doc_id, channel, now, origin_ref, collector_note),
+            )
+        abs_path = coord.vault_dir / rel_path
+        if abs_path.exists():
+            parsed = parse_markdown_file(abs_path)
+            fm = dict(parsed.frontmatter)
+            disc_list = list(fm.get("discoveries") or [])
+            disc_list.append(
+                {
+                    "channel": channel,
+                    "discovered_at": now,
+                    "origin_ref": origin_ref,
+                    "collector_note": collector_note,
+                }
+            )
+            fm["discoveries"] = disc_list
+            rendered = dump_markdown(fm, parsed.body)
+            sha = atomic_write_text(abs_path, rendered)
+            coord._record_sync_stamp(rel_path, abs_path, sha, rendered)
 
 
 def ingest_document(

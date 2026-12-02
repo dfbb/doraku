@@ -12,6 +12,12 @@ interface FeedItem {
   display_score: number;
   stance: string;
   evidence_cluster_id: string | null;
+  related_docs?: Array<{
+    doc_id: string;
+    title: string;
+    display_score: number;
+    stance: string;
+  }>;
 }
 
 interface FeedResponse {
@@ -30,12 +36,14 @@ interface DocumentDetail {
   author: string;
   source_type: string;
   body: string;
+  related_topics?: Array<{ rel_path: string; title: string }>;
   blocks: Array<{
     block_id: string;
     speaker_role: string | null;
     speaker_name: string | null;
     timestamp: string | null;
     snippet: string;
+    text?: string;
   }>;
 }
 
@@ -52,6 +60,7 @@ interface TodayReadingPageProps {
   initialAnchor?: string | null;
   onStartDiscuss: (docId: string, title: string) => void;
   onNavigateWikiProposals: () => void;
+  onOpenWikiPage?: (relPath: string) => void;
 }
 
 const STANCES = [
@@ -66,6 +75,7 @@ export function TodayReadingPage({
   initialAnchor,
   onStartDiscuss,
   onNavigateWikiProposals,
+  onOpenWikiPage,
 }: TodayReadingPageProps) {
   const [feed, setFeed] = useState<FeedResponse | null>(null);
   const [duePredictions, setDuePredictions] = useState<DuePrediction[]>([]);
@@ -183,6 +193,21 @@ export function TodayReadingPage({
                 <span>来源：{activeDoc.source_type}</span>
                 {activeDoc.author && <span>作者：{activeDoc.author}</span>}
               </div>
+              {activeDoc.related_topics && activeDoc.related_topics.length > 0 && (
+                <div style={{ display: "flex", flexWrap: "wrap", gap: "8px", marginBottom: "10px", fontSize: "var(--text-sm)" }}>
+                  <span style={{ color: "var(--ink-muted)" }}>关联专题：</span>
+                  {activeDoc.related_topics.map((tp) => (
+                    <button
+                      key={tp.rel_path}
+                      type="button"
+                      className="link-action"
+                      onClick={() => onOpenWikiPage?.(tp.rel_path)}
+                    >
+                      {tp.title}
+                    </button>
+                  ))}
+                </div>
+              )}
               <div style={{ borderTop: "1px solid var(--border-hairline)", paddingTop: "12px" }}>
                 {activeDoc.blocks.map((blk) => {
                   const matched =
@@ -199,8 +224,8 @@ export function TodayReadingPage({
                         )}
                         {blk.timestamp && <span>{blk.timestamp}</span>}
                       </div>
-                      <p className="prose" style={{ margin: 0 }}>
-                        {blk.snippet}
+                      <p className="prose" style={{ margin: 0, whiteSpace: "pre-wrap" }}>
+                        {blk.text || blk.snippet}
                       </p>
                     </div>
                   );
@@ -223,6 +248,22 @@ export function TodayReadingPage({
                     {item.published_at && <span>{item.published_at.slice(0, 10)}</span>}
                   </div>
                   <p className="prose">{item.why_read_today}</p>
+                  {item.related_docs && item.related_docs.length > 0 && (
+                    <div style={{ margin: "0 0 10px", fontSize: "var(--text-sm)", color: "var(--ink-muted)" }}>
+                      同事件关联报道（{item.related_docs.length}）：
+                      {item.related_docs.map((rd) => (
+                        <button
+                          key={rd.doc_id}
+                          type="button"
+                          className="link-action"
+                          style={{ marginLeft: "8px" }}
+                          onClick={() => void openDoc(rd.doc_id)}
+                        >
+                          {rd.title}（{rd.display_score}星）
+                        </button>
+                      ))}
+                    </div>
+                  )}
 
                   <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "14px" }}>
                     <div className="segmented" role="group" aria-label="质量星级">

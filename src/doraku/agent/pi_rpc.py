@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import os
+import sys
 import uuid
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
@@ -11,6 +12,62 @@ from pathlib import Path
 from typing import Any
 
 from doraku.observability.logger import StructuredLogger
+
+_SANDBOX_EXTENSION_TS = """import path from "node:path";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+
+function isInsideDir(target: string, root: string): boolean {
+  const resolvedTarget = path.resolve(target);
+  const resolvedRoot = path.resolve(root);
+  return resolvedTarget === resolvedRoot || resolvedTarget.startsWith(resolvedRoot + path.sep);
+}
+
+const MUTATING_BASH_RE =
+  /(>>?|\\brm\\b|\\bmv\\b|\\bcp\\b|\\btee\\b|\\btruncate\\b|\\bunlink\\b|\\bchmod\\b|\\bchown\\b|\\bsed\\s+-i\\b|\\bmkdir\\b|\\btouch\\b)/i;
+
+export default function (pi: ExtensionAPI) {
+  const stagingDir = process.env.DORAKU_STAGING_DIR ? path.resolve(process.env.DORAKU_STAGING_DIR) : "";
+  const vaultDir = process.env.DORAKU_VAULT_DIR ? path.resolve(process.env.DORAKU_VAULT_DIR) : "";
+
+  pi.on("tool_call", async (event) => {
+    if (!stagingDir) return undefined;
+
+    if (event.toolName === "write" || event.toolName === "edit") {
+      const rawPath = String((event.input as Record<string, unknown>)?.path ?? "");
+      if (!rawPath) return { block: true, reason: "Doraku sandbox rejected write/edit without path" };
+      const target = path.resolve(process.cwd(), rawPath);
+      if (!isInsideDir(target, stagingDir)) {
+        return {
+          block: true,
+          reason: `Doraku sandbox denied ${event.toolName} outside staging dir (${stagingDir}): ${target}`,
+        };
+      }
+      return undefined;
+    }
+
+    if (event.toolName === "bash" && vaultDir) {
+      const cmd = String((event.input as Record<string, unknown>)?.command ?? "");
+      if (cmd.includes(vaultDir) && MUTATING_BASH_RE.test(cmd)) {
+        return {
+          block: true,
+          reason: `Doraku sandbox blocked mutating bash command referencing read-only Vault (${vaultDir})`,
+        };
+      }
+    }
+
+    return undefined;
+  });
+}
+"""
+
+
+def ensure_sandbox_extension(pi_config_dir: Path) -> Path:
+    ext_dir = Path(pi_config_dir).resolve() / "extensions"
+    ext_dir.mkdir(parents=True, exist_ok=True)
+    ext_path = ext_dir / "doraku-sandbox-guard.ts"
+    if not ext_path.exists() or ext_path.read_text(encoding="utf-8") != _SANDBOX_EXTENSION_TS:
+        ext_path.write_text(_SANDBOX_EXTENSION_TS, encoding="utf-8")
+    return ext_path
 
 
 class PiUnavailableError(RuntimeError):
@@ -43,11 +100,17 @@ class PiSandboxPolicy:
         env = dict(base_env)
         repo_root = Path(__file__).resolve().parents[3]
         rt = repo_root / "3rd" / "runtime"
-        extra_paths = [
-            str(rt / "venv" / "bin"),
-            str(rt / "node" / "bin"),
-            str(rt / "pi" / "node_modules" / ".bin"),
+        candidates = [
+            Path(sys.executable).resolve().parent,
+            rt / "venv" / "bin",
+            rt / "node" / "bin",
+            rt / "pi" / "node_modules" / ".bin",
         ]
+        extra_paths: list[str] = []
+        for p in candidates:
+            s = str(p)
+            if p.exists() and s not in extra_paths:
+                extra_paths.append(s)
         existing_path = env.get("PATH", "")
         env["PATH"] = ":".join([*extra_paths, existing_path]) if existing_path else ":".join(extra_paths)
         env["PI_CODING_AGENT_DIR"] = str(Path(pi_config_dir).resolve())
@@ -57,15 +120,17 @@ class PiSandboxPolicy:
         return env
 
     def snapshot_vault_hashes(self) -> dict[str, str]:
-        """Take lightweight file hash snapshot of Vault Markdown to detect unauthorized mutation."""
+        """Take file hash snapshot of all Vault files (including skills & binaries) to detect unauthorized mutation."""
         snap: dict[str, str] = {}
         if not self.vault_dir.exists():
             return snap
-        for root_name in ("raw", "wiki", "works"):
+        for root_name in ("raw", "wiki", "works", "skills"):
             sub = self.vault_dir / root_name
             if not sub.exists():
                 continue
-            for p in sub.rglob("*.md"):
+            for p in sub.rglob("*"):
+                if not p.is_file():
+                    continue
                 try:
                     snap[p.relative_to(self.vault_dir).as_posix()] = hashlib.sha256(p.read_bytes()).hexdigest()
                 except OSError:
@@ -99,6 +164,7 @@ class PiRpcClient:
             raise PiUnavailableError(f"Pi binary not found: {self.pi_bin}")
         self.sandbox.staging_dir.mkdir(parents=True, exist_ok=True)
         self.pi_config_dir.mkdir(parents=True, exist_ok=True)
+        sandbox_ext = ensure_sandbox_extension(self.pi_config_dir)
 
         cmd = [
             str(self.pi_bin),
@@ -107,6 +173,8 @@ class PiRpcClient:
             "--no-session",
             "--agent-dir",
             str(self.pi_config_dir.resolve()),
+            "--extension",
+            str(sandbox_ext),
             "--provider",
             provider,
             "--model",

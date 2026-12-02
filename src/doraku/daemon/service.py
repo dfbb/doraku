@@ -47,6 +47,10 @@ def _systemd_user_available() -> bool:
     return res.returncode == 0
 
 
+def _systemd_escape(value: Any) -> str:
+    return str(value).replace("\\", "\\\\").replace('"', '\\"')
+
+
 def render_systemd_unit(
     *,
     ctl_script: Path,
@@ -61,11 +65,11 @@ def render_systemd_unit(
         "After=network-online.target\n\n"
         "[Service]\n"
         "Type=simple\n"
-        f"Environment=DORAKU_VAULT_DIR={vault_dir}\n"
-        f"Environment=DORAKU_RUNTIME_DIR={runtime_dir}\n"
+        f'Environment="DORAKU_VAULT_DIR={_systemd_escape(vault_dir)}"\n'
+        f'Environment="DORAKU_RUNTIME_DIR={_systemd_escape(runtime_dir)}"\n'
         f"Environment=DORAKU_HOST={host}\n"
         f"Environment=DORAKU_PORT={port}\n"
-        f"ExecStart={ctl_script} serve\n"
+        f'ExecStart="{_systemd_escape(ctl_script)}" serve\n'
         "Restart=on-failure\n"
         "RestartSec=5\n\n"
         "[Install]\n"
@@ -256,6 +260,8 @@ def run_doctor(*, cfg: DorakuConfig, repo_root: Path) -> dict[str, Any]:
     except Exception as exc:
         ar_home_err = str(exc)
 
+    packaged_static = Path(__file__).resolve().parent.parent / "api" / "static" / "index.html"
+    repo_static = repo_root / "src" / "doraku" / "api" / "static" / "index.html"
     return {
         "os": {"ok": platform.system() == "Linux", "value": f"{platform.system()} {platform.machine()}"},
         "python": {
@@ -271,6 +277,6 @@ def run_doctor(*, cfg: DorakuConfig, repo_root: Path) -> dict[str, Any]:
             "GPT_TOKEN": bool(resolve_secret("GPT_TOKEN", cfg.runtime_dir)),
         },
         "static_webgui": {
-            "ok": (repo_root / "src" / "doraku" / "api" / "static" / "index.html").exists(),
+            "ok": packaged_static.exists() or repo_static.exists(),
         },
     }

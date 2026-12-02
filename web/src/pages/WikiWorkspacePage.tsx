@@ -54,10 +54,15 @@ interface ViewpointHistory {
 
 interface WikiWorkspacePageProps {
   initialTab?: "pages" | "proposals" | "viewpoints";
+  initialPagePath?: string | null;
   onOpenQuote: (docId: string, anchor: string) => void;
 }
 
-export function WikiWorkspacePage({ initialTab = "pages", onOpenQuote }: WikiWorkspacePageProps) {
+export function WikiWorkspacePage({
+  initialTab = "pages",
+  initialPagePath,
+  onOpenQuote,
+}: WikiWorkspacePageProps) {
   const [subTab, setSubTab] = useState<"pages" | "proposals" | "viewpoints">(initialTab);
   const [tree, setTree] = useState<WikiTreeItem[]>([]);
   const [query, setQuery] = useState("");
@@ -69,9 +74,12 @@ export function WikiWorkspacePage({ initialTab = "pages", onOpenQuote }: WikiWor
   const [proposals, setProposals] = useState<ProposalItem[]>([]);
   const [viewpoints, setViewpoints] = useState<ViewpointSummary[]>([]);
   const [activeVpHistory, setActiveVpHistory] = useState<ViewpointHistory | null>(null);
-  const [editStatement, setEditStatement] = useState("");
-  const [editConditions, setEditConditions] = useState("");
-  const [editReason, setEditReason] = useState("");
+  const [proposalEdits, setProposalEdits] = useState<
+    Record<string, { statement: string; conditions: string; reason: string }>
+  >({});
+  const [vpEditStatement, setVpEditStatement] = useState("");
+  const [vpEditConditions, setVpEditConditions] = useState("");
+  const [vpEditReason, setVpEditReason] = useState("");
   const [notice, setNotice] = useState("");
 
   async function loadAll() {
@@ -95,6 +103,12 @@ export function WikiWorkspacePage({ initialTab = "pages", onOpenQuote }: WikiWor
   useEffect(() => {
     setSubTab(initialTab);
   }, [initialTab]);
+
+  useEffect(() => {
+    if (initialPagePath) {
+      void openPage(initialPagePath);
+    }
+  }, [initialPagePath]);
 
   async function openPage(relPath: string) {
     const data = await apiClient.get<{
@@ -140,19 +154,32 @@ export function WikiWorkspacePage({ initialTab = "pages", onOpenQuote }: WikiWor
     void loadAll();
   }
 
+  function updateProposalEdit(
+    propId: string,
+    patch: Partial<{ statement: string; conditions: string; reason: string }>,
+  ) {
+    setProposalEdits((prev) => {
+      const current = prev[propId] ?? { statement: "", conditions: "", reason: "" };
+      return { ...prev, [propId]: { ...current, ...patch } };
+    });
+  }
+
   async function handleProposalAction(
     propId: string,
     action: "approve" | "edit_approve" | "needs_evidence" | "defer" | "reject",
   ) {
+    const draft = proposalEdits[propId] ?? { statement: "", conditions: "", reason: "" };
     await apiClient.post(`/api/v1/proposals/${propId}/action`, {
       action,
-      edited_statement: action === "edit_approve" && editStatement.trim() ? editStatement.trim() : undefined,
-      edited_conditions: action === "edit_approve" && editConditions.trim() ? editConditions.trim() : undefined,
-      revision_reason: editReason.trim(),
+      edited_statement: action === "edit_approve" && draft.statement.trim() ? draft.statement.trim() : undefined,
+      edited_conditions: action === "edit_approve" && draft.conditions.trim() ? draft.conditions.trim() : undefined,
+      revision_reason: draft.reason.trim(),
     });
-    setEditStatement("");
-    setEditConditions("");
-    setEditReason("");
+    setProposalEdits((prev) => {
+      const next = { ...prev };
+      delete next[propId];
+      return next;
+    });
     setNotice(`已处理提案 ${propId}（操作：${action}）`);
     void loadAll();
   }
@@ -162,22 +189,40 @@ export function WikiWorkspacePage({ initialTab = "pages", onOpenQuote }: WikiWor
     setActiveVpHistory(hist);
     const latest = hist.versions[hist.versions.length - 1];
     if (latest) {
-      setEditStatement(latest.statement);
-      setEditConditions(latest.conditions);
-      setEditReason("");
+      setVpEditStatement(latest.statement);
+      setVpEditConditions(latest.conditions);
+      setVpEditReason("");
     }
   }
 
   async function handleDirectEditViewpoint() {
-    if (!activeVpHistory || !editStatement.trim()) return;
+    if (!activeVpHistory || !vpEditStatement.trim()) return;
     await apiClient.put(`/api/v1/viewpoints/${activeVpHistory.id}`, {
-      new_statement: editStatement.trim(),
-      new_conditions: editConditions.trim(),
-      revision_reason: editReason.trim(),
+      new_statement: vpEditStatement.trim(),
+      new_conditions: vpEditConditions.trim(),
+      revision_reason: vpEditReason.trim(),
     });
     setNotice(`已升版观点 ${activeVpHistory.id}，旧版本已完整保留。`);
     await openViewpointHistory(activeVpHistory.id);
     void loadAll();
+  }
+
+  function handleSearchHitClick(hit: SearchHit) {
+    if (hit.scope === "raw") {
+      onOpenQuote(hit.doc_id, "p01");
+      return;
+    }
+    const matched = tree.find((node) => node.page_id === hit.doc_id);
+    if (matched) {
+      void openPage(matched.rel_path);
+      return;
+    }
+    if (hit.scope === "wiki/proposals") {
+      setSubTab("proposals");
+    } else if (hit.scope === "wiki/me" && hit.doc_id.startsWith("vp_")) {
+      setSubTab("viewpoints");
+      void openViewpointHistory(hit.doc_id);
+    }
   }
 
   const pendingProposals = proposals.filter((p) => p.status === "pending");
@@ -232,7 +277,7 @@ export function WikiWorkspacePage({ initialTab = "pages", onOpenQuote }: WikiWor
                   key={`${hit.doc_id}-${idx}`}
                   type="button"
                   className="tree-item"
-                  onClick={() => hit.scope === "raw" && onOpenQuote(hit.doc_id, "p01")}
+                  onClick={() => handleSearchHitClick(hit)}
                 >
                   <div style={{ fontWeight: 600 }}>{hit.title}</div>
                   <div style={{ color: "var(--ink-muted)" }}>{hit.snippet.slice(0, 60)}</div>
@@ -333,14 +378,14 @@ export function WikiWorkspacePage({ initialTab = "pages", onOpenQuote }: WikiWor
                         <input
                           className="input"
                           placeholder="可选：改写后再批准的新表述"
-                          value={editStatement}
-                          onChange={(e) => setEditStatement(e.target.value)}
+                          value={proposalEdits[prop.id]?.statement ?? ""}
+                          onChange={(e) => updateProposalEdit(prop.id, { statement: e.target.value })}
                         />
                         <input
                           className="input"
                           placeholder="可选：修订原因"
-                          value={editReason}
-                          onChange={(e) => setEditReason(e.target.value)}
+                          value={proposalEdits[prop.id]?.reason ?? ""}
+                          onChange={(e) => updateProposalEdit(prop.id, { reason: e.target.value })}
                         />
                         <div style={{ display: "flex", flexWrap: "wrap", gap: "10px" }}>
                           <button
@@ -438,20 +483,20 @@ export function WikiWorkspacePage({ initialTab = "pages", onOpenQuote }: WikiWor
                           <textarea
                             className="textarea"
                             rows={2}
-                            value={editStatement}
-                            onChange={(e) => setEditStatement(e.target.value)}
+                            value={vpEditStatement}
+                            onChange={(e) => setVpEditStatement(e.target.value)}
                           />
                           <input
                             className="input"
                             placeholder="适用条件"
-                            value={editConditions}
-                            onChange={(e) => setEditConditions(e.target.value)}
+                            value={vpEditConditions}
+                            onChange={(e) => setVpEditConditions(e.target.value)}
                           />
                           <input
                             className="input"
                             placeholder="修订原因"
-                            value={editReason}
-                            onChange={(e) => setEditReason(e.target.value)}
+                            value={vpEditReason}
+                            onChange={(e) => setVpEditReason(e.target.value)}
                           />
                           <button
                             type="button"

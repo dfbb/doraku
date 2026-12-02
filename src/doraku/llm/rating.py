@@ -26,6 +26,46 @@ class ScreenBatchOutput(BaseModel):
     selected_ids: list[str] = Field(default_factory=list)
 
 
+RssScreenOutput = ScreenBatchOutput
+
+
+async def screen_rss_items(
+    items: list[Any],
+    router: Any,
+    focus_text: str,
+    *,
+    batch_size: int = 15,
+    max_selected: int = 40,
+) -> list[Any]:
+    """Screen raw RSS ItemRef candidates in memory BEFORE ingesting full articles."""
+    if not items:
+        return []
+    templates = _load_templates()
+    selected: list[Any] = []
+    seen: set[str] = set()
+    step = max(1, batch_size)
+
+    for start in range(0, len(items), step):
+        batch = items[start : start + step]
+        by_id = {str(it.external_id): it for it in batch}
+        items_text = "\n".join(
+            f"- {it.external_id} | {it.title} | {str(it.summary or '')[:180]}"
+            for it in batch
+        )
+        prompt = templates["screen_rss"].format(
+            focus_text=focus_text or "通用科技与产业研究",
+            items_text=items_text,
+        )
+        out = await router.complete_json(prompt, RssScreenOutput, model_alias="batch")
+        for ext_id in out.selected_ids:
+            if ext_id in by_id and ext_id not in seen:
+                seen.add(ext_id)
+                selected.append(by_id[ext_id])
+                if len(selected) >= max_selected:
+                    return selected
+    return selected
+
+
 def _load_profiles() -> dict[str, Any]:
     return yaml.safe_load((_PROMPTS_DIR / "profiles.yaml").read_text(encoding="utf-8"))
 
@@ -44,27 +84,28 @@ def _sync_rating_to_markdown(
     rating_dict: dict[str, Any],
     stance: str,
 ) -> None:
-    with coord.db.connect() as conn:
-        row = conn.execute("SELECT rel_path FROM documents WHERE id = ?", (doc_id,)).fetchone()
-    if not row:
-        return
-    rel_path = str(row["rel_path"])
-    abs_path = coord.vault_dir / rel_path
-    if not abs_path.exists():
-        return
-    parsed = parse_markdown_file(abs_path)
-    fm = dict(parsed.frontmatter)
-    fm["rating"] = {
-        "auto_score": rating_dict["auto_score"],
-        "auto_reason": rating_dict["auto_reason"],
-        "manual_score": rating_dict["manual_score"],
-        "display_score": rating_dict["display_score"],
-        "rated_at": rating_dict["rated_at"],
-    }
-    fm["stance"] = stance
-    rendered = dump_markdown(fm, parsed.body)
-    sha = atomic_write_text(abs_path, rendered)
-    coord._record_sync_stamp(rel_path, abs_path, sha, rendered)
+    with coord._thread_lock:
+        with coord.db.connect() as conn:
+            row = conn.execute("SELECT rel_path FROM documents WHERE id = ?", (doc_id,)).fetchone()
+        if not row:
+            return
+        rel_path = str(row["rel_path"])
+        abs_path = coord.vault_dir / rel_path
+        if not abs_path.exists():
+            return
+        parsed = parse_markdown_file(abs_path)
+        fm = dict(parsed.frontmatter)
+        fm["rating"] = {
+            "auto_score": rating_dict["auto_score"],
+            "auto_reason": rating_dict["auto_reason"],
+            "manual_score": rating_dict["manual_score"],
+            "display_score": rating_dict["display_score"],
+            "rated_at": rating_dict["rated_at"],
+        }
+        fm["stance"] = stance
+        rendered = dump_markdown(fm, parsed.body)
+        sha = atomic_write_text(abs_path, rendered)
+        coord._record_sync_stamp(rel_path, abs_path, sha, rendered)
 
 
 async def screen_rss_batch(

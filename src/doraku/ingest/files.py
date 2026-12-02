@@ -208,22 +208,41 @@ async def import_url(
     url: str,
     *,
     fetcher: Callable[[str], Awaitable[str]] | None = None,
+    agent_reach: Any | None = None,
 ) -> IngestResult:
     fetch_fn = fetcher or _default_fetch_html
-    html = await fetch_fn(url)
-    soup = BeautifulSoup(html, "html.parser")
-    title_tag = soup.find("title")
-    title = title_tag.get_text(" ", strip=True) if title_tag else url
+    title = url
+    extracted = ""
+    fetch_error: Exception | None = None
 
-    extracted = trafilatura.extract(html, output_format="markdown", include_links=True) or ""
-    if len(extracted.strip()) < 40:
-        article = soup.find("article") or soup.find("main") or soup.body
-        extracted = article.get_text("\n\n", strip=True) if article else soup.get_text("\n\n", strip=True)
+    try:
+        html = await fetch_fn(url)
+        soup = BeautifulSoup(html, "html.parser")
+        title_tag = soup.find("title")
+        title = title_tag.get_text(" ", strip=True) if title_tag else url
+        extracted = trafilatura.extract(html, output_format="markdown", include_links=True) or ""
+        if len(extracted.strip()) < 40:
+            article = soup.find("article") or soup.find("main") or soup.body
+            extracted = article.get_text("\n\n", strip=True) if article else soup.get_text("\n\n", strip=True)
+    except Exception as exc:
+        fetch_error = exc
+
+    if len(extracted.strip()) < 40 and agent_reach is not None:
+        ar_res = await agent_reach.run_cli(["read", url])
+        if int(ar_res.get("returncode", 1)) == 0 and str(ar_res.get("stdout") or "").strip():
+            extracted = str(ar_res["stdout"]).strip()
+            first_line = extracted.splitlines()[0].strip()
+            if first_line.startswith("#"):
+                title = first_line.lstrip("#").strip() or title
+            fetch_error = None
+
+    if fetch_error is not None and not extracted.strip():
+        raise fetch_error
 
     return ingest_document(
         coord,
         title=title,
-        body=extracted.strip() + "\n",
+        body=(extracted.strip() or title) + "\n",
         source_type="web",
         channel="manual_url",
         origin_ref=url,

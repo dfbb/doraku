@@ -12,6 +12,7 @@ from doraku.api.auth import require_auth
 from doraku.api.deps import DorakuContainer, get_container
 from doraku.ingest.files import import_uploaded_file, import_url
 from doraku.ingest.personal import import_personal_file
+from doraku.ingest.plugins.base import AgentReachAdapter
 from doraku.ingest.plugins.rss import import_opml
 from doraku.llm.cold_start import confirm_cold_start_drafts
 from doraku.storage.markdown import parse_markdown_file
@@ -89,7 +90,11 @@ async def import_url_endpoint(
     body: UrlImportBody,
     c: DorakuContainer = Depends(get_container),
 ) -> dict[str, Any]:
-    res = await import_url(c.coord, body.url)
+    ar_adapter = AgentReachAdapter(c.cfg.resolved_agent_reach_home(), c.logger)
+    try:
+        res = await import_url(c.coord, body.url, agent_reach=ar_adapter)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"URL import failed: {exc}") from exc
     return {
         "doc_id": res.doc_id,
         "version": res.version,

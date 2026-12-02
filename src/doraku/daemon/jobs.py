@@ -82,6 +82,7 @@ class JobRunner:
         self.logger = logger
         self.event_bus = event_bus
         self._handlers: dict[str, JobHandler] = {}
+        self._run_lock = asyncio.Lock()
 
     def register_handler(self, job_type: str, handler: JobHandler) -> None:
         self._handlers[job_type] = handler
@@ -347,15 +348,35 @@ class JobRunner:
                 }
             )
 
-    async def run_until_idle(self) -> None:
-        while True:
-            with self.db.connect() as conn:
-                row = conn.execute(
-                    "SELECT * FROM jobs WHERE status = 'queued' ORDER BY created_at ASC LIMIT 1"
-                ).fetchone()
+    def _claim_next_queued_job(self) -> dict[str, Any] | None:
+        now = _utc_now_iso()
+        with self.db.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT * FROM jobs WHERE status = 'queued' ORDER BY created_at ASC LIMIT 1"
+            ).fetchone()
             if row is None:
-                return
-            await self.run_one(self._row_to_dict(row))
+                return None
+            cur = conn.execute(
+                """
+                UPDATE jobs
+                SET status = 'running', started_at = COALESCE(started_at, ?), updated_at = ?
+                WHERE id = ? AND status = 'queued'
+                """,
+                (now, now, row["id"]),
+            )
+            if cur.rowcount == 0:
+                return None
+            claimed = conn.execute("SELECT * FROM jobs WHERE id = ?", (row["id"],)).fetchone()
+            return self._row_to_dict(claimed) if claimed else None
+
+    async def run_until_idle(self) -> None:
+        async with self._run_lock:
+            while True:
+                job_row = self._claim_next_queued_job()
+                if job_row is None:
+                    return
+                await self.run_one(job_row)
 
     @staticmethod
     def _row_to_dict(row: Any) -> dict[str, Any]:

@@ -7,14 +7,16 @@ from fastapi import APIRouter, Depends, HTTPException
 
 from doraku.api.auth import require_auth
 from doraku.api.deps import DorakuContainer, get_container
+from doraku.config import local_today
 
 router = APIRouter(prefix="/api/v1/widgets", tags=["widgets"], dependencies=[Depends(require_auth)])
 
 
 def _build_widget_cards(c: DorakuContainer) -> list[dict[str, Any]]:
     now_iso = datetime.now(timezone.utc).isoformat()
-    today = datetime.now(timezone.utc).date().isoformat()
-    base_url = f"http://{c.cfg.host}:{c.cfg.port}"
+    today = local_today(c.cfg.timezone).isoformat()
+    public_host = "127.0.0.1" if c.cfg.host in {"0.0.0.0", "::", ""} else c.cfg.host
+    base_url = f"http://{public_host}:{c.cfg.port}"
 
     with c.db.connect() as conn:
         rec_rows = conn.execute(

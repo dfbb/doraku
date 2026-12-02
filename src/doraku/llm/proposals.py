@@ -6,6 +6,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from doraku.config import local_today
 from doraku.storage.coordinator import StorageCoordinator
 from doraku.storage.db import Database
 from doraku.storage.markdown import new_id, parse_markdown_file
@@ -38,8 +39,12 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _today_str() -> str:
-    return datetime.now(timezone.utc).date().isoformat()
+def _today_str(timezone_name: str = "Asia/Shanghai") -> str:
+    return local_today(timezone_name).isoformat()
+
+
+def _norm_ref(ref: str) -> str:
+    return str(ref).strip().lstrip("[").rstrip("]").strip()
 
 
 async def generate_proposals_for_documents(
@@ -206,19 +211,26 @@ def apply_proposal_action(
             return {"proposal_id": prop_id, "status": new_status}
 
         # approve / edit_approve
+        current_status = str(prop_row["status"] or "")
+        if current_status in {"approved", "rejected"}:
+            raise ValueError(f"Proposal {prop_id} is already {current_status}")
+
         statement = (edited_statement or str(prop_row["proposed_statement"])).strip()
         conditions = (
             edited_conditions
             if edited_conditions is not None
             else str(prop_row["scope_conditions"] or "")
         ).strip()
-        evidence_refs: list[str] = json.loads(str(prop_row["evidence_refs_json"] or "[]"))
+        raw_refs: list[str] = json.loads(str(prop_row["evidence_refs_json"] or "[]"))
+        evidence_refs: list[str] = [_norm_ref(r) for r in raw_refs if _norm_ref(r)]
         proposal_type = str(prop_row["proposal_type"])
-        target_id = str(prop_row["target_id"] or "")
+        target_id = str(prop_row["target_id"] or "").strip()
         resulting_version: int | None = None
         target_rel = ""
 
-        if proposal_type == "revise_viewpoint" and target_id:
+        if proposal_type == "revise_viewpoint":
+            if not target_id:
+                raise ValueError(f"revise_viewpoint proposal {prop_id} requires a non-empty target_id")
             target_rel = f"wiki/me/viewpoints/{target_id}.md"
             vp_abs = coord.vault_dir / target_rel
             if not vp_abs.exists():
@@ -522,8 +534,13 @@ def edit_viewpoint_directly(
         return {"viewpoint_id": vp_id, "version": new_ver, "rel_path": rel_path}
 
 
-def list_due_predictions(db: Database, as_of: date | None = None) -> list[dict[str, Any]]:
-    cutoff = (as_of or datetime.now(timezone.utc).date()).isoformat()
+def list_due_predictions(
+    db: Database,
+    as_of: date | None = None,
+    *,
+    timezone_name: str = "Asia/Shanghai",
+) -> list[dict[str, Any]]:
+    cutoff = (as_of or local_today(timezone_name)).isoformat()
     with db.connect() as conn:
         rows = conn.execute(
             """

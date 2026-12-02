@@ -25,6 +25,7 @@ export function OnboardingPage({ onOpenQuote }: OnboardingPageProps) {
   const [urlInput, setUrlInput] = useState("");
   const [importAsSkill, setImportAsSkill] = useState(false);
   const [isSelf, setIsSelf] = useState(true);
+  const [sourceType, setSourceType] = useState("auto");
   const [drafts, setDrafts] = useState<Record<string, DraftItem>>({});
   const [activeDraft, setActiveDraft] = useState<"methodology" | "worldview" | "focus">("methodology");
   const [plugins, setPlugins] = useState<PluginInfo[]>([]);
@@ -62,6 +63,9 @@ export function OnboardingPage({ onOpenQuote }: OnboardingPageProps) {
       form.append("file", file);
       form.append("is_self", String(isSelf));
       form.append("import_as_skill", String(importAsSkill));
+      if (sourceType !== "auto") {
+        form.append("source_type", sourceType);
+      }
       await apiClient.upload("/api/v1/onboarding/upload", form);
       count += 1;
     }
@@ -145,7 +149,7 @@ export function OnboardingPage({ onOpenQuote }: OnboardingPageProps) {
             <label className="field-label" htmlFor="personal-files">
               上传演讲、采访、思考笔记、PDF/EPUB 或写作规范
             </label>
-            <div style={{ display: "flex", gap: "16px", marginBottom: "8px", fontSize: "var(--text-sm)" }}>
+            <div style={{ display: "flex", flexWrap: "wrap", gap: "14px", alignItems: "center", marginBottom: "8px", fontSize: "var(--text-sm)" }}>
               <label>
                 <input
                   type="checkbox"
@@ -162,6 +166,19 @@ export function OnboardingPage({ onOpenQuote }: OnboardingPageProps) {
                 />{" "}
                 同时导入为创作 Skill
               </label>
+              <select
+                className="select"
+                style={{ width: "170px" }}
+                aria-label="材料类型"
+                value={sourceType}
+                onChange={(e) => setSourceType(e.target.value)}
+              >
+                <option value="auto">自动识别类型</option>
+                <option value="personal_interview">个人采访/访谈速记</option>
+                <option value="personal_speech">个人演讲/分享稿</option>
+                <option value="personal_note">个人思考/世界观</option>
+                <option value="upload">外部上传资料</option>
+              </select>
             </div>
             <input
               id="personal-files"

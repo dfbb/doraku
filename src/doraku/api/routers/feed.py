@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 
 from doraku.api.auth import require_auth
 from doraku.api.deps import DorakuContainer, get_container
+from doraku.config import local_today
 from doraku.llm.rating import set_manual_rating, set_stance
 
 router = APIRouter(prefix="/api/v1", tags=["feed"], dependencies=[Depends(require_auth)])
@@ -31,7 +32,7 @@ class FeedFeedbackBody(BaseModel):
 
 @router.get("/feed/today")
 async def get_today_feed(c: DorakuContainer = Depends(get_container)) -> dict[str, Any]:
-    today = datetime.now(timezone.utc).date().isoformat()
+    today = local_today(c.cfg.timezone).isoformat()
     with c.db.connect() as conn:
         rows = conn.execute(
             """
@@ -66,6 +67,39 @@ async def get_today_feed(c: DorakuContainer = Depends(get_container)) -> dict[st
                 LIMIT 20
                 """
             ).fetchall()
+
+        items = [dict(r) for r in rows]
+        cluster_ids = {str(it["evidence_cluster_id"]) for it in items if it.get("evidence_cluster_id")}
+        cluster_map: dict[str, list[dict[str, Any]]] = {}
+        if cluster_ids:
+            placeholders = ",".join("?" for _ in cluster_ids)
+            cl_rows = conn.execute(
+                f"""
+                SELECT d.id AS doc_id, d.title, d.evidence_cluster_id,
+                       COALESCE(r.display_score, r.auto_score, 3) AS display_score,
+                       COALESCE(r.stance, 'unmarked') AS stance
+                FROM documents d
+                LEFT JOIN ratings r ON r.doc_id = d.id
+                WHERE d.status = 'active' AND d.evidence_cluster_id IN ({placeholders})
+                ORDER BY COALESCE(r.display_score, r.auto_score, 3) DESC, d.created_at DESC
+                """,
+                tuple(cluster_ids),
+            ).fetchall()
+            for cr in cl_rows:
+                cluster_map.setdefault(str(cr["evidence_cluster_id"]), []).append(dict(cr))
+        for it in items:
+            cid = str(it.get("evidence_cluster_id") or "")
+            it["related_docs"] = [
+                {
+                    "doc_id": r["doc_id"],
+                    "title": r["title"],
+                    "display_score": r["display_score"],
+                    "stance": r["stance"],
+                }
+                for r in cluster_map.get(cid, [])
+                if r["doc_id"] != it["doc_id"]
+            ]
+
         pending_props = conn.execute("SELECT COUNT(*) FROM proposals WHERE status = 'pending'").fetchone()[0]
         due_preds = conn.execute(
             "SELECT COUNT(*) FROM predictions WHERE review_status = 'pending' AND deadline <= ?",
@@ -79,7 +113,7 @@ async def get_today_feed(c: DorakuContainer = Depends(get_container)) -> dict[st
         ]
     return {
         "date": today,
-        "items": [dict(r) for r in rows],
+        "items": items,
         "sidebar": {
             "pending_proposals": pending_props,
             "due_predictions": due_preds,

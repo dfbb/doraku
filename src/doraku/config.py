@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import os
 import tempfile
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import yaml
 from pydantic import BaseModel, Field
@@ -13,6 +15,22 @@ LlmApiType = Literal["openai_completion", "openai_response", "anthropic_message"
 
 def _project_root() -> Path:
     return Path(__file__).resolve().parents[2]
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def local_today(timezone_name: str = "Asia/Shanghai", *, now: datetime | None = None) -> date:
+    """Return the local calendar date for the configured timezone."""
+    ref = now or _utc_now()
+    if ref.tzinfo is None:
+        ref = ref.replace(tzinfo=timezone.utc)
+    try:
+        tz = ZoneInfo(timezone_name or "Asia/Shanghai")
+    except ZoneInfoNotFoundError:
+        tz = timezone.utc
+    return ref.astimezone(tz).date()
 
 
 class ModelEndpointConfig(BaseModel):
