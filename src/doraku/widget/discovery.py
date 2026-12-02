@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.metadata
 import importlib.util
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -44,8 +45,22 @@ def discover_widget_plugins(
     include_entry_points: bool = True,
 ) -> DiscoveryResult:
     result = DiscoveryResult()
+    builtin_ids: set[str] = set()
     for builtin in get_builtin_widget_plugins():
         result.plugins[builtin.manifest.plugin_id] = builtin
+        builtin_ids.add(builtin.manifest.plugin_id)
+
+    def _register_third_party(plug: WidgetPlugin, source: str) -> None:
+        pid = plug.manifest.plugin_id
+        if pid in builtin_ids:
+            result.errors.append(
+                {
+                    "source": source,
+                    "error": f"ValueError: third-party plugin cannot override built-in plugin_id {pid!r}",
+                }
+            )
+            return
+        result.plugins[pid] = plug
 
     if plugins_dir is not None:
         pdir = Path(plugins_dir)
@@ -59,9 +74,14 @@ def discover_widget_plugins(
                     if spec is None or spec.loader is None:
                         raise ImportError(f"Could not create module spec for {py_file}")
                     module = importlib.util.module_from_spec(spec)
-                    spec.loader.exec_module(module)
+                    sys.modules[mod_name] = module
+                    try:
+                        spec.loader.exec_module(module)
+                    except Exception:
+                        sys.modules.pop(mod_name, None)
+                        raise
                     for plug in _extract_module_plugins(module):
-                        result.plugins[plug.manifest.plugin_id] = plug
+                        _register_third_party(plug, str(py_file))
                 except Exception as exc:
                     result.errors.append({"source": str(py_file), "error": f"{type(exc).__name__}: {exc}"})
 
@@ -77,10 +97,10 @@ def discover_widget_plugins(
                 if isinstance(candidates, (list, tuple)):
                     for c in candidates:
                         plug = _validate_plugin(c)
-                        result.plugins[plug.manifest.plugin_id] = plug
+                        _register_third_party(plug, f"entrypoint:{ep.name}")
                 else:
                     plug = _validate_plugin(candidates)
-                    result.plugins[plug.manifest.plugin_id] = plug
+                    _register_third_party(plug, f"entrypoint:{ep.name}")
             except Exception as exc:
                 result.errors.append({"source": f"entrypoint:{ep.name}", "error": f"{type(exc).__name__}: {exc}"})
 

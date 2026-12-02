@@ -18,9 +18,13 @@ def _now_iso() -> str:
 
 
 def validate_safe_http_url(url: str) -> str:
-    cleaned = (url or "").strip()
+    if not isinstance(url, str):
+        raise ValueError(f"Blocked non-string widget deep link: {url!r}")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
+        raise ValueError(f"Blocked widget deep link containing control characters: {url!r}")
+    cleaned = url.strip()
     parsed = urllib.parse.urlparse(cleaned)
-    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc or not parsed.hostname:
         raise ValueError(f"Blocked non-HTTP(S) widget deep link: {url!r}")
     return cleaned
 
@@ -99,8 +103,12 @@ class WidgetHostController:
             max_items = self.get_max_items(pid)
             try:
                 snap = plug.fetch_card(self.client, max_items=max_items)
+                if not isinstance(snap, WidgetCardSnapshot):
+                    raise TypeError(f"Plugin {pid} returned {type(snap).__name__}, expected WidgetCardSnapshot")
+                # Validate full JSON serializability inside the isolated try block so malformed plugins never crash host
                 snap.stale = False
                 snap.last_error = ""
+                snap = WidgetCardSnapshot.from_dict(snap.to_dict())
                 self.snapshots[pid] = snap
                 any_succeeded = True
             except Exception as exc:

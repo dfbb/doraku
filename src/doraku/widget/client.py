@@ -53,11 +53,10 @@ class WidgetApiClient:
     def _current_token(self) -> str:
         if self._explicit_token:
             return self._explicit_token
-        if self.token_file is not None and self.token_file.is_file():
-            val = self.token_file.read_text(encoding="utf-8", errors="replace").strip()
-            if val:
-                self.token = val
-                return val
+        resolved = resolve_widget_token(None, self.token_file)
+        if resolved:
+            self.token = resolved
+            return resolved
         return self.token
 
     def _headers(self, accept: str = "application/json") -> dict[str, str]:
@@ -86,12 +85,13 @@ class WidgetApiClient:
         path: str = "/api/v1/jobs/stream",
         *,
         stop_event: threading.Event | None = None,
+        sse_timeout: float = 45.0,
     ) -> Iterator[dict[str, Any]]:
         parsed = urllib.parse.urlsplit(self.base_url)
         host = parsed.hostname or "127.0.0.1"
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
         conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
-        conn = conn_cls(host, port, timeout=self.timeout)
+        conn = conn_cls(host, port, timeout=float(sse_timeout))
         try:
             conn.request("GET", path, headers=self._headers("text/event-stream"))
             resp = conn.getresponse()

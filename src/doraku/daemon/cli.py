@@ -24,6 +24,15 @@ def _repo_root() -> Path:
 
 
 def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "widget":
+        from doraku.widget.cli import main as widget_main
+
+        extra = raw_argv[1:]
+        if extra and extra[0] == "--":
+            extra = extra[1:]
+        return widget_main(extra)
+
     parser = argparse.ArgumentParser(prog="doraku", description="Doraku local research & writing daemon CLI")
     sub = parser.add_subparsers(dest="command", required=True)
 

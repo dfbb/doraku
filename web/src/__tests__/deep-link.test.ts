@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseDeepLink } from "../api/deepLink";
+import { parseDeepLink, resolveTabAfterPageLoad } from "../api/deepLink";
 
 describe("parseDeepLink", () => {
   it("parses reading doc deep links and proposal wiki deep links", () => {
@@ -24,5 +24,11 @@ describe("parseDeepLink", () => {
       wikiTab: "viewpoints",
       proposalId: null,
     });
+  });
+
+  it("preserves proposals/viewpoints deep-link tab during background wiki page preload", () => {
+    expect(resolveTabAfterPageLoad("proposals", false)).toBe("proposals");
+    expect(resolveTabAfterPageLoad("viewpoints", false)).toBe("viewpoints");
+    expect(resolveTabAfterPageLoad("proposals", true)).toBe("pages");
   });
 });

@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import queue
 import threading
-import time
 from typing import Any
 
 from doraku.widget.host import WidgetHostController
+
+SSE_REFRESH_EVENTS: frozenset[str] = frozenset(
+    {"job_succeeded", "job_failed", "predictions_due", "job_completed", "updated"}
+)
 
 # Architectural Cool Stone & Prussian Cobalt Ink palette (aligned with Doraku WebGUI)
 _BG_CANVAS = "#F7F7F5"
@@ -29,6 +33,8 @@ class DorakuWidgetWindow:
         self.controller = controller
         self.refresh_interval_ms = max(5_000, int(refresh_interval_ms))
         self._stop_event = threading.Event()
+        self._refresh_queue: queue.Queue[str] = queue.Queue()
+        self._refresh_in_flight = False
         self._show_settings = False
         self._root: Any = None
         self._status_label: Any = None
@@ -43,21 +49,47 @@ class DorakuWidgetWindow:
                     for ev in self.controller.client.iter_sse_events(
                         "/api/v1/jobs/stream",
                         stop_event=self._stop_event,
+                        sse_timeout=45.0,
                     ):
                         if self._stop_event.is_set():
                             break
                         ev_name = str(ev.get("event") or ev.get("type") or "")
-                        if ev_name in {"job_completed", "predictions_due", "updated"} and self._root is not None:
-                            try:
-                                self._root.after(0, self.refresh_and_render)
-                            except Exception:
-                                break
+                        if ev_name in SSE_REFRESH_EVENTS:
+                            self.request_refresh_async()
                 except Exception:
                     pass
-                self._stop_event.wait(10.0)
+                self._stop_event.wait(3.0)
 
         t = threading.Thread(target=_watch, daemon=True, name="doraku-widget-sse")
         t.start()
+
+    def request_refresh_async(self) -> None:
+        if self._refresh_in_flight or self._stop_event.is_set():
+            return
+        self._refresh_in_flight = True
+
+        def _worker() -> None:
+            try:
+                self.controller.refresh_all()
+            finally:
+                self._refresh_in_flight = False
+                self._refresh_queue.put("rendered")
+
+        threading.Thread(target=_worker, daemon=True, name="doraku-widget-refresh").start()
+
+    def _poll_refresh_queue(self) -> None:
+        if self._root is None or self._stop_event.is_set():
+            return
+        drained = False
+        while True:
+            try:
+                self._refresh_queue.get_nowait()
+                drained = True
+            except queue.Empty:
+                break
+        if drained:
+            self._render_cards()
+        self._root.after(200, self._poll_refresh_queue)
 
     def _render_cards(self) -> None:
         import tkinter as tk
@@ -228,13 +260,12 @@ class DorakuWidgetWindow:
             pass
 
     def refresh_and_render(self) -> None:
-        self.controller.refresh_all()
-        self._render_cards()
+        self.request_refresh_async()
 
     def _schedule_tick(self) -> None:
         if self._root is None or self._stop_event.is_set():
             return
-        self.refresh_and_render()
+        self.request_refresh_async()
         self._root.after(self.refresh_interval_ms, self._schedule_tick)
 
     def run(self) -> int:
@@ -320,8 +351,10 @@ class DorakuWidgetWindow:
             root.destroy()
 
         root.protocol("WM_DELETE_WINDOW", _on_close)
-        self.refresh_and_render()
+        self._render_cards()
+        self.request_refresh_async()
         self._start_sse_watcher()
+        root.after(200, self._poll_refresh_queue)
         root.after(self.refresh_interval_ms, self._schedule_tick)
         root.mainloop()
         self._stop_event.set()

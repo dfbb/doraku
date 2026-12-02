@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { apiClient } from "../api/client";
+import { resolveTabAfterPageLoad } from "../api/deepLink";
 import { MarkdownEditor } from "../components/MarkdownEditor";
 
 interface WikiTreeItem {
@@ -94,7 +95,7 @@ export function WikiWorkspacePage({
     setProposals(p);
     setViewpoints(v);
     if (!selectedPath && t.length > 0) {
-      void openPage(t[0].rel_path);
+      void openPage(t[0].rel_path, { switchTab: false });
     }
   }
 
@@ -108,11 +109,20 @@ export function WikiWorkspacePage({
 
   useEffect(() => {
     if (initialPagePath) {
-      void openPage(initialPagePath);
+      void openPage(initialPagePath, { switchTab: true });
     }
   }, [initialPagePath]);
 
-  async function openPage(relPath: string) {
+  useEffect(() => {
+    if (subTab === "proposals" && initialProposalId && proposals.length > 0) {
+      const el = document.getElementById(`proposal-${initialProposalId}`);
+      if (el && typeof el.scrollIntoView === "function") {
+        el.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+    }
+  }, [subTab, initialProposalId, proposals]);
+
+  async function openPage(relPath: string, opts?: { switchTab?: boolean }) {
     const data = await apiClient.get<{
       path: string;
       frontmatter: { title?: string };
@@ -121,7 +131,8 @@ export function WikiWorkspacePage({
     setSelectedPath(data.path);
     setPageTitle(data.frontmatter?.title ?? relPath);
     setPageBody(data.body);
-    setSubTab("pages");
+    const shouldSwitch = opts?.switchTab ?? true;
+    setSubTab((prev) => resolveTabAfterPageLoad(prev, shouldSwitch));
   }
 
   async function runSearch() {

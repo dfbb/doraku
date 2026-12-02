@@ -39,3 +39,7 @@ export function parseDeepLink(pathname: string, search: string): DeepLinkTarget 
     proposalId,
   };
 }
+
+export function resolveTabAfterPageLoad(currentTab: WikiSubTab, switchToPages: boolean): WikiSubTab {
+  return switchToPages ? "pages" : currentTab;
+}

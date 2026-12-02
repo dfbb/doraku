@@ -31,8 +31,18 @@ async def list_jobs_endpoint(
 async def stream_jobs_endpoint(c: DorakuContainer = Depends(get_container)) -> StreamingResponse:
     async def _stream() -> AsyncIterator[str]:
         yield f"data: {json.dumps({'event': 'connected'})}\n\n"
-        async for ev in c.event_bus.subscribe():
-            yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
+        gen = c.event_bus.subscribe()
+        try:
+            while True:
+                try:
+                    ev = await asyncio.wait_for(gen.__anext__(), timeout=20.0)
+                    yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
+                except asyncio.TimeoutError:
+                    yield ": keepalive\n\n"
+                except StopAsyncIteration:
+                    break
+        finally:
+            await gen.aclose()
 
     return StreamingResponse(_stream(), media_type="text/event-stream")
 
