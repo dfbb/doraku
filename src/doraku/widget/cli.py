@@ -38,11 +38,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--refresh-sec", type=int, default=30, help="GUI refresh interval in seconds")
     args = parser.parse_args(argv)
 
-    token = resolve_widget_token(args.token, Path(args.token_file) if args.token_file else None)
+    token_file = Path(args.token_file) if args.token_file else None
+    token = args.token.strip() if args.token else ""
     state_dir = Path(args.state_dir) if args.state_dir else _default_state_dir()
     plugins_dir = Path(args.plugins_dir) if args.plugins_dir else _default_plugins_dir()
 
-    client = WidgetApiClient(args.url, token=token)
+    client = WidgetApiClient(args.url, token=token, token_file=token_file)
     store = SnapshotStore(state_dir)
     controller = WidgetHostController(
         client,

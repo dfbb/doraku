@@ -36,15 +36,35 @@ def resolve_widget_token(token: str | None = None, token_file: Path | None = Non
 class WidgetApiClient:
     """Stdlib-only HTTP/SSE client connecting the Desktop Widget host to Doraku daemon."""
 
-    def __init__(self, base_url: str = "http://127.0.0.1:7788", token: str = "", *, timeout: float = 5.0) -> None:
+    def __init__(
+        self,
+        base_url: str = "http://127.0.0.1:7788",
+        token: str = "",
+        *,
+        token_file: Path | None = None,
+        timeout: float = 5.0,
+    ) -> None:
         self.base_url = base_url.rstrip("/")
-        self.token = token.strip()
+        self._explicit_token = token.strip()
+        self.token_file = Path(token_file) if token_file is not None else None
+        self.token = self._explicit_token or resolve_widget_token(None, self.token_file)
         self.timeout = float(timeout)
+
+    def _current_token(self) -> str:
+        if self._explicit_token:
+            return self._explicit_token
+        if self.token_file is not None and self.token_file.is_file():
+            val = self.token_file.read_text(encoding="utf-8", errors="replace").strip()
+            if val:
+                self.token = val
+                return val
+        return self.token
 
     def _headers(self, accept: str = "application/json") -> dict[str, str]:
         headers = {"Accept": accept, "User-Agent": "DorakuWidget/1.0"}
-        if self.token:
-            headers["Authorization"] = f"Bearer {self.token}"
+        tok = self._current_token()
+        if tok:
+            headers["Authorization"] = f"Bearer {tok}"
         return headers
 
     def get_json(self, path: str) -> Any:
