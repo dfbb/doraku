@@ -100,7 +100,7 @@ class DorakuConfig(BaseModel):
 
     @property
     def db_path(self) -> Path:
-        return self.runtime_dir / "index" / "doraku.db"
+        return self.runtime_dir / "state" / "doraku.db"
 
     @property
     def logs_dir(self) -> Path:
