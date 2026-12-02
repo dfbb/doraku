@@ -1,0 +1,30 @@
+# Isolated third-party runtimes, reference repos, and local test data
+3rd/
+test/
+
+# Local dev / runtime / agent scratch
+.doraku-dev/
+.agy-memory/
+.superpowers/
+.worktrees/
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.venv/
+
+# SQLite WAL/SHM files
+*.db-wal
+*.db-shm
+
+# Frontend dependencies & built static bundle
+web/node_modules/
+web/dist/
+src/doraku/api/static/
+
+# OS / Editor
+.DS_Store
+*.swp
