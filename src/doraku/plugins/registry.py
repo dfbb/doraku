@@ -55,7 +55,14 @@ class PluginRegistry:
                 ),
             )
 
-    def register_widget(self, widget_id: str, display_name: str, *, stage: str = "M3") -> None:
+    def register_widget(
+        self,
+        widget_id: str,
+        display_name: str,
+        *,
+        stage: str = "M3",
+        default_enabled: bool = True,
+    ) -> None:
         self._widgets[widget_id] = {
             "plugin_id": widget_id,
             "display_name": display_name,
@@ -69,13 +76,21 @@ class PluginRegistry:
                 INSERT INTO plugins_state(
                     plugin_id, display_name, stage, enabled, status,
                     config_json, last_check_json, updated_at
-                ) VALUES (?, ?, ?, 0, 'planned_m3', '{}', '{}', ?)
+                ) VALUES (?, ?, ?, ?, 'ready', '{}', '{}', ?)
                 ON CONFLICT(plugin_id) DO UPDATE SET
                     display_name = excluded.display_name,
                     stage = excluded.stage,
+                    enabled = CASE
+                        WHEN plugins_state.status = 'planned_m3' THEN excluded.enabled
+                        ELSE plugins_state.enabled
+                    END,
+                    status = CASE
+                        WHEN plugins_state.status = 'planned_m3' THEN 'ready'
+                        ELSE plugins_state.status
+                    END,
                     updated_at = excluded.updated_at
                 """,
-                (widget_id, display_name, stage, now),
+                (widget_id, display_name, stage, 1 if default_enabled else 0, now),
             )
 
     def get_source(self, plugin_id: str) -> SourcePlugin | None:
@@ -139,12 +154,27 @@ class PluginRegistry:
         if plugin is None:
             if plugin_id in self._widgets:
                 w = self._widgets[plugin_id]
-                return HealthReport(
+                report = HealthReport(
                     plugin_id=plugin_id,
-                    status="planned_m3",
-                    message=f"Widget {w['display_name']} is scheduled for M3.",
-                    details={"stage": w["stage"]},
+                    status="ready",
+                    message=f"Widget {w['display_name']} card provider is ready.",
+                    details={"stage": w["stage"], "kind": "widget"},
                 )
+                now = _utc_now_iso()
+                with self.db.connect() as conn:
+                    conn.execute(
+                        "UPDATE plugins_state SET status = ?, last_check_json = ?, updated_at = ? WHERE plugin_id = ?",
+                        (
+                            report.status,
+                            json.dumps(
+                                {"status": report.status, "message": report.message, "details": report.details},
+                                ensure_ascii=False,
+                            ),
+                            now,
+                            plugin_id,
+                        ),
+                    )
+                return report
             raise KeyError(f"Unknown plugin: {plugin_id}")
 
         report = await plugin.check_health()

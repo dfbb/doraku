@@ -55,12 +55,14 @@ interface ViewpointHistory {
 interface WikiWorkspacePageProps {
   initialTab?: "pages" | "proposals" | "viewpoints";
   initialPagePath?: string | null;
+  initialProposalId?: string | null;
   onOpenQuote: (docId: string, anchor: string) => void;
 }
 
 export function WikiWorkspacePage({
   initialTab = "pages",
   initialPagePath,
+  initialProposalId,
   onOpenQuote,
 }: WikiWorkspacePageProps) {
   const [subTab, setSubTab] = useState<"pages" | "proposals" | "viewpoints">(initialTab);
@@ -344,7 +346,16 @@ export function WikiWorkspacePage({
                 <p className="prose">当前没有提案记录。仅当出现实质性新增证据时才会生成提案。</p>
               ) : (
                 proposals.map((prop) => (
-                  <div key={prop.id} className="feed-row">
+                  <div
+                    key={prop.id}
+                    id={`proposal-${prop.id}`}
+                    className="feed-row"
+                    style={
+                      initialProposalId === prop.id
+                        ? { borderLeft: "3px solid var(--accent)", paddingLeft: "12px" }
+                        : undefined
+                    }
+                  >
                     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline" }}>
                       <h3 style={{ margin: "0 0 6px", fontSize: "var(--text-heading)", fontFamily: "var(--font-display)" }}>
                         {prop.title}

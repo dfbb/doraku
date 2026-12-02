@@ -1,12 +1,11 @@
 import { useEffect, useState } from "react";
 import { apiClient } from "./api/client";
+import { parseDeepLink, type RouteKey, type WikiSubTab } from "./api/deepLink";
 import { JobsLogsDrawer } from "./components/JobsLogsDrawer";
 import { OnboardingPage } from "./pages/OnboardingPage";
 import { StudioPage } from "./pages/StudioPage";
 import { TodayReadingPage } from "./pages/TodayReadingPage";
 import { WikiWorkspacePage } from "./pages/WikiWorkspacePage";
-
-type RouteKey = "reading" | "wiki" | "studio" | "onboarding";
 
 interface HealthSummary {
   status: string;
@@ -16,32 +15,39 @@ interface HealthSummary {
   degraded_sources?: number;
 }
 
-function routeFromPathname(pathname: string): RouteKey {
-  if (pathname.startsWith("/wiki")) return "wiki";
-  if (pathname.startsWith("/studio")) return "studio";
-  if (pathname.startsWith("/onboarding")) return "onboarding";
-  return "reading";
-}
-
 export function App() {
-  const [route, setRoute] = useState<RouteKey>(() => routeFromPathname(window.location.pathname));
+  const initialLink = parseDeepLink(window.location.pathname, window.location.search);
+  const [route, setRoute] = useState<RouteKey>(initialLink.route);
   const [health, setHealth] = useState<HealthSummary>({ status: "connecting" });
   const [drawerOpen, setDrawerOpen] = useState(false);
-  const [quoteTarget, setQuoteTarget] = useState<{ docId: string; anchor: string } | null>(null);
-  const [wikiTab, setWikiTab] = useState<"pages" | "proposals" | "viewpoints">("pages");
+  const [quoteTarget, setQuoteTarget] = useState<{ docId: string; anchor: string } | null>(
+    initialLink.docId ? { docId: initialLink.docId, anchor: initialLink.anchor } : null,
+  );
+  const [wikiTab, setWikiTab] = useState<WikiSubTab>(initialLink.wikiTab);
+  const [wikiProposalTarget, setWikiProposalTarget] = useState<string | null>(initialLink.proposalId);
   const [wikiPageTarget, setWikiPageTarget] = useState<string | null>(null);
   const [discussSeed, setDiscussSeed] = useState<{ docId: string; title: string } | null>(null);
 
   function navigate(next: RouteKey) {
     setRoute(next);
     const targetPath = next === "reading" ? "/reading" : `/${next}`;
-    if (window.location.pathname !== targetPath) {
+    if (window.location.pathname !== targetPath || window.location.search) {
       window.history.pushState({}, "", targetPath);
     }
   }
 
   useEffect(() => {
-    const onPop = () => setRoute(routeFromPathname(window.location.pathname));
+    const onPop = () => {
+      const parsed = parseDeepLink(window.location.pathname, window.location.search);
+      setRoute(parsed.route);
+      if (parsed.docId) {
+        setQuoteTarget({ docId: parsed.docId, anchor: parsed.anchor });
+      }
+      if (parsed.route === "wiki") {
+        setWikiTab(parsed.wikiTab);
+        setWikiProposalTarget(parsed.proposalId);
+      }
+    };
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
   }, []);
@@ -130,6 +136,7 @@ export function App() {
           <WikiWorkspacePage
             initialTab={wikiTab}
             initialPagePath={wikiPageTarget}
+            initialProposalId={wikiProposalTarget}
             onOpenQuote={openQuoteInReader}
           />
         )}
