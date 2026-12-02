@@ -229,3 +229,38 @@ async def test_llm_router_supports_openai_and_anthropic_with_json_retry(tmp_path
     r2 = await router.complete_json("score deep", RatingOutput, model_alias="claude-sonnet-5-5")
     assert r2.score == 5 and attempts["anthropic"] == 1
     await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_llm_router_bumps_max_tokens_when_truncated_by_length(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("DEEPSEEK_TOKEN", "sk-test-deepseek")
+    rt = tmp_path / "rt"
+    cfg = load_config(runtime_dir=rt)
+    assert cfg.batch_model.max_output_tokens == 393216
+    seen_max_tokens: list[int] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        seen_max_tokens.append(body["max_tokens"])
+        if len(seen_max_tokens) == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [{"message": {"content": ""}, "finish_reason": "length"}],
+                    "usage": {"total_tokens": body["max_tokens"]},
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": '{"score": 4, "reason": "ok"}'}, "finish_reason": "stop"}],
+                "usage": {"total_tokens": 200},
+            },
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    router = LLMRouter(cfg, rt, StructuredLogger(rt / "logs", mirror_stdout=False), client=client)
+    res = await router.complete_json("rate", RatingOutput, model_alias="batch", max_tokens=4096)
+    assert res.score == 4
+    assert seen_max_tokens == [4096, 8192]
+    await client.aclose()

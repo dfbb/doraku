@@ -51,6 +51,8 @@ def _redact_string(text: str) -> str:
 
 def _is_sensitive_key(key: str) -> bool:
     low = key.lower()
+    if low.endswith("_tokens") or low.endswith("_tokens_details") or low == "tokens":
+        return False
     if low == "key" or low.endswith("_key") or low.endswith("-key"):
         return True
     return any(tok in low for tok in _SENSITIVE_KEY_TOKENS)

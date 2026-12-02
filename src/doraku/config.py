@@ -30,7 +30,7 @@ def default_batch_model() -> ModelEndpointConfig:
         llm_type="openai_completion",
         llm_base_url="https://api.deepseek.com/",
         llm_api_key_env="DEEPSEEK_TOKEN",
-        max_output_tokens=8192,
+        max_output_tokens=393216,
         provider_name="deepseek",
     )
 

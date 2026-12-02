@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -95,12 +96,18 @@ async def run_cold_start_synthesis(
     ]
     chunks = _chunk_lines(formatted_lines, max_chars=6000)
 
+    sem = asyncio.Semaphore(4)
+
+    async def _map_chunk(chunk: str) -> SelfMapExtract:
+        async with sem:
+            prompt = f"{templates['cold_start_map']}\n\n{chunk}"
+            return await router.complete_json(prompt, SelfMapExtract, model_alias="batch", max_tokens=16384)
+
+    mapped_results = await asyncio.gather(*(_map_chunk(c) for c in chunks))
     all_methods: list[str] = []
     all_worldview: list[str] = []
     all_topics: list[str] = []
-    for chunk in chunks:
-        prompt = f"{templates['cold_start_map']}\n\n{chunk}"
-        mapped = await router.complete_json(prompt, SelfMapExtract, model_alias="batch")
+    for mapped in mapped_results:
         all_methods.extend(mapped.methods)
         all_worldview.extend(mapped.worldview_points)
         all_topics.extend(mapped.focus_topics)
@@ -111,7 +118,12 @@ async def run_cold_start_synthesis(
         f"### 提取的世界观线索\n" + "\n".join(f"- {w}" for w in all_worldview) + "\n\n"
         f"### 提取的关注主题\n" + "\n".join(f"- {t}" for t in all_topics)
     )
-    reduced = await router.complete_json(reduce_input, ColdStartSynthesisOutput, model_alias="batch")
+    reduced = await router.complete_json(
+        reduce_input,
+        ColdStartSynthesisOutput,
+        model_alias="batch",
+        max_tokens=32768,
+    )
     now_iso = datetime.now(timezone.utc).isoformat()
 
     meth_path = coord.save_wiki_page(

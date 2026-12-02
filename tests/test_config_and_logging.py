@@ -117,3 +117,20 @@ def test_logger_rotates_and_cleans_old_logs(tmp_path: Path):
     rotated = list(log_dir.glob("doraku-*.jsonl*"))
     assert len(rotated) >= 2
     assert redact_payload({"token": "abc", "safe": "ok"}) == {"token": "[REDACTED]", "safe": "ok"}
+
+
+def test_logger_preserves_usage_token_counts_while_redacting_secret_tokens():
+    cleaned = redact_payload(
+        {
+            "auth_token": "sk-secret",
+            "usage": {
+                "prompt_tokens": 1200,
+                "completion_tokens": 450,
+                "total_tokens": 1650,
+                "prompt_cache_hit_tokens": 800,
+            },
+        }
+    )
+    assert cleaned["auth_token"] == "[REDACTED]"
+    assert cleaned["usage"]["prompt_tokens"] == 1200
+    assert cleaned["usage"]["total_tokens"] == 1650

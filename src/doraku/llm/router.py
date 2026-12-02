@@ -70,7 +70,7 @@ class LLMRouter:
         system: str,
         user_prompt: str,
         max_tokens: int,
-    ) -> tuple[str, dict[str, Any]]:
+    ) -> tuple[str, dict[str, Any], str]:
         owns_client = self._client is None
         client = self._client or httpx.AsyncClient(timeout=self.timeout)
         effective_max = min(max_tokens, ep.max_output_tokens)
@@ -97,7 +97,7 @@ class LLMRouter:
                     for blk in (data.get("content") or [])
                     if isinstance(blk, dict) and blk.get("type") == "text"
                 ]
-                return "\n".join(parts), dict(data.get("usage") or {})
+                return "\n".join(parts), dict(data.get("usage") or {}), str(data.get("stop_reason") or "")
 
             if ep.llm_type == "openai_response":
                 url = _build_endpoint_url(ep.llm_base_url, "responses")
@@ -121,7 +121,7 @@ class LLMRouter:
                             if "text" in part:
                                 chunks.append(str(part["text"]))
                     text = "\n".join(chunks)
-                return text, dict(data.get("usage") or {})
+                return text, dict(data.get("usage") or {}), str(data.get("status") or "")
 
             # Default: openai_completion
             url = _build_endpoint_url(ep.llm_base_url, "chat/completions")
@@ -142,8 +142,10 @@ class LLMRouter:
             resp = await client.post(url, headers=headers, json=payload)
             resp.raise_for_status()
             data = resp.json()
-            text = str(data["choices"][0]["message"]["content"] or "")
-            return text, dict(data.get("usage") or {})
+            choice = data["choices"][0]
+            text = str(choice["message"].get("content") or "")
+            finish_reason = str(choice.get("finish_reason") or "")
+            return text, dict(data.get("usage") or {}), finish_reason
         finally:
             if owns_client:
                 await client.aclose()
@@ -155,7 +157,7 @@ class LLMRouter:
         *,
         model_alias: str = "batch",
         system: str = "",
-        max_tokens: int = 8192,
+        max_tokens: int = 16384,
     ) -> T:
         ep = self.resolve_endpoint(model_alias)
         api_key = resolve_secret(ep.llm_api_key_env, self.runtime_dir)
@@ -170,10 +172,13 @@ class LLMRouter:
         )
 
         cur_prompt = prompt
+        cur_max_tokens = max_tokens
         last_err: Exception | None = None
         for attempt in range(3):
             t0 = time.monotonic()
-            raw_text, usage = await self._call_provider(ep, api_key, sys_prompt, cur_prompt, max_tokens)
+            raw_text, usage, finish_reason = await self._call_provider(
+                ep, api_key, sys_prompt, cur_prompt, cur_max_tokens
+            )
             duration_ms = int((time.monotonic() - t0) * 1000)
             self.logger.log(
                 "INFO",
@@ -181,7 +186,7 @@ class LLMRouter:
                 f"completed {schema_model.__name__} via {ep.llm_model}",
                 duration_ms=duration_ms,
                 retry=attempt,
-                detail={"model": ep.llm_model, "usage": usage},
+                detail={"model": ep.llm_model, "finish_reason": finish_reason, "usage": usage},
             )
             try:
                 candidate = _extract_json_text(raw_text)
@@ -189,17 +194,23 @@ class LLMRouter:
                 return schema_model.model_validate(parsed)
             except (json.JSONDecodeError, ValidationError) as exc:
                 last_err = exc
+                if finish_reason in {"length", "max_tokens"} or not raw_text.strip():
+                    cur_max_tokens = min(cur_max_tokens * 2, ep.max_output_tokens)
                 self.logger.log(
                     "WARN",
                     "llm.router",
                     f"JSON schema retry for {schema_model.__name__}",
                     retry=attempt + 1,
                     error_kind=type(exc).__name__,
-                    detail={"error": str(exc)[:300]},
+                    detail={
+                        "error": str(exc)[:300],
+                        "finish_reason": finish_reason,
+                        "next_max_tokens": cur_max_tokens,
+                    },
                 )
                 cur_prompt = (
                     f"{prompt}\n\n[Previous response failed JSON/schema validation: {str(exc)[:240]}. "
-                    "Respond ONLY with valid JSON matching the schema.]"
+                    "Respond ONLY with concise valid JSON matching the schema.]"
                 )
 
         raise RuntimeError(f"LLM failed to produce valid {schema_model.__name__}: {last_err}")
