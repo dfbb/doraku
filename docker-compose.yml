@@ -1,0 +1,27 @@
+services:
+  doraku:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: doraku
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:7788:7788"
+    volumes:
+      - "${DORAKU_VAULT_HOST:-./vault}:/data/vault"
+      - "${DORAKU_RUNTIME_HOST:-./runtime}:/data/runtime"
+    environment:
+      - DORAKU_HOST=0.0.0.0
+      - DORAKU_PORT=7788
+      - DORAKU_VAULT_DIR=/data/vault
+      - DORAKU_RUNTIME_DIR=/data/runtime
+      - TZ=${TZ:-Asia/Shanghai}
+      - DEEPSEEK_TOKEN=${DEEPSEEK_TOKEN:-}
+      - CLAUDE_TOKEN=${CLAUDE_TOKEN:-}
+      - GPT_TOKEN=${GPT_TOKEN:-}
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:7788/api/v1/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s

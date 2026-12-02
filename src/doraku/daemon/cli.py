@@ -1,0 +1,74 @@
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+import uvicorn
+
+from doraku.api.app import create_app
+from doraku.config import load_config
+from doraku.daemon.service import (
+    install_service,
+    run_doctor,
+    service_status,
+    start_service,
+    stop_service,
+    uninstall_service,
+)
+
+
+def _repo_root() -> Path:
+    return Path(__file__).resolve().parents[3]
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="doraku", description="Doraku local research & writing daemon CLI")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    serve_p = sub.add_parser("serve", help="Run the Doraku HTTP/SSE daemon in the foreground")
+    serve_p.add_argument("--host", default=None, help="Bind host (default from config/env)")
+    serve_p.add_argument("--port", type=int, default=None, help="Bind port (default from config/env)")
+
+    svc_p = sub.add_parser("service", help="Manage Linux background daemon service")
+    svc_p.add_argument(
+        "action",
+        choices=["install", "uninstall", "start", "stop", "status", "doctor"],
+        help="Service action",
+    )
+
+    args = parser.parse_args(argv)
+    cfg = load_config()
+
+    if args.command == "serve":
+        if args.host:
+            cfg.host = args.host
+        if args.port:
+            cfg.port = args.port
+        app = create_app(cfg)
+        uvicorn.run(app, host=cfg.host, port=cfg.port, log_level="info")
+        return 0
+
+    ctl_script = _repo_root() / "scripts" / "doraku-ctl.sh"
+    if args.action == "install":
+        res = install_service(cfg, ctl_script=ctl_script)
+    elif args.action == "uninstall":
+        res = uninstall_service(cfg)
+    elif args.action == "start":
+        res = start_service(cfg, ctl_script=ctl_script)
+    elif args.action == "stop":
+        res = stop_service(cfg)
+    elif args.action == "status":
+        res = service_status(cfg)
+    elif args.action == "doctor":
+        res = run_doctor(cfg=cfg, repo_root=_repo_root())
+    else:
+        return 2
+
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
