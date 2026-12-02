@@ -1,0 +1,42 @@
+star_anchors:
+  1: "营销水文、重复转述、情绪宣泄，无新增事实或分析价值"
+  2: "常规新闻简讯或泛泛观点，有基础信息但缺乏深度或一手依据"
+  3: "可靠一手整理或结构清晰的行业分析，值得按需参考"
+  4: "强证据、强洞察或清晰反方论证，包含可复核数据/实验/逻辑链"
+  5: "长期有效的方法论基石、里程碑级原始实验、或高密度结构性判断"
+
+profiles:
+  paper:
+    label: "技术与学术论文"
+    criteria: "关注实验设计严谨度、消融对比、可复现性、关键指标边界条件与真实工程增量，不迷信宏大叙事。"
+  policy_econ:
+    label: "政经与宏观数据"
+    criteria: "关注统计口径、时间窗口、制度约束、利益相关方博弈与二阶效应，必须明确数据适用时期。"
+  interview:
+    label: "人物访谈与实录"
+    criteria: "关注受访者一手实操经验、真实踩坑细节、量化数字与反共识判断，过滤客套话。"
+  book:
+    label: "书籍与长篇专著"
+    criteria: "关注核心思想框架、历史案例密度、概念辨析深度与跨周期适用性。"
+  skill:
+    label: "方法论与写作规范"
+    criteria: "关注可执行步骤、清晰约束条件、反例边界与可复用结构。"
+  news_analysis:
+    label: "行业评论与新闻分析"
+    criteria: "关注事实核查密度、反方论证质量、逻辑自洽性与信息增量，严厉扣分无依据情绪输出。"
+  work:
+    label: "个人演讲与对外作品"
+    criteria: "关注论点锐度、受众适配、数据支撑完整性与结构节奏。"
+
+source_type_to_profile:
+  personal_interview: interview
+  personal_speech: work
+  personal_note: skill
+  skill_source: skill
+  book: book
+  rss: news_analysis
+  web: news_analysis
+  upload: news_analysis
+  paper: paper
+  policy_econ: policy_econ
+  news_analysis: news_analysis
