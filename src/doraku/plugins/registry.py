@@ -18,10 +18,17 @@ class PluginRegistry:
         self._sources: dict[str, SourcePlugin] = {}
         self._widgets: dict[str, dict[str, Any]] = {}
 
-    def register_source(self, plugin: SourcePlugin) -> None:
+    def register_source(
+        self,
+        plugin: SourcePlugin,
+        *,
+        initial_status: str | None = None,
+        default_enabled: bool | None = None,
+    ) -> None:
         self._sources[plugin.plugin_id] = plugin
         now = _utc_now_iso()
-        default_status = "planned_m2" if plugin.stage == "M2" else "ready"
+        default_status = initial_status or ("planned_m2" if plugin.stage == "M2" else "ready")
+        enabled_val = (1 if plugin.stage == "M1" else 0) if default_enabled is None else (1 if default_enabled else 0)
         with self.db.connect() as conn:
             conn.execute(
                 """
@@ -32,13 +39,17 @@ class PluginRegistry:
                 ON CONFLICT(plugin_id) DO UPDATE SET
                     display_name = excluded.display_name,
                     stage = excluded.stage,
+                    status = CASE
+                        WHEN plugins_state.status IN ('planned_m2', 'planned_m3') THEN excluded.status
+                        ELSE plugins_state.status
+                    END,
                     updated_at = excluded.updated_at
                 """,
                 (
                     plugin.plugin_id,
                     plugin.display_name,
                     plugin.stage,
-                    1 if plugin.stage == "M1" else 0,
+                    enabled_val,
                     default_status,
                     now,
                 ),
@@ -83,6 +94,34 @@ class PluginRegistry:
                 "SELECT * FROM plugins_state WHERE plugin_id = ?", (plugin_id,)
             ).fetchone()
         return self._row_to_dict(row)
+
+    def update_config(self, plugin_id: str, config: dict[str, Any]) -> dict[str, Any]:
+        now = _utc_now_iso()
+        with self.db.connect() as conn:
+            existing = conn.execute(
+                "SELECT config_json FROM plugins_state WHERE plugin_id = ?", (plugin_id,)
+            ).fetchone()
+            if existing is None:
+                raise KeyError(f"Unknown plugin: {plugin_id}")
+            merged = json.loads(existing["config_json"] or "{}")
+            merged.update(config)
+            conn.execute(
+                "UPDATE plugins_state SET config_json = ?, updated_at = ? WHERE plugin_id = ?",
+                (json.dumps(merged, ensure_ascii=False), now, plugin_id),
+            )
+            row = conn.execute(
+                "SELECT * FROM plugins_state WHERE plugin_id = ?", (plugin_id,)
+            ).fetchone()
+        return self._row_to_dict(row)
+
+    def get_config(self, plugin_id: str) -> dict[str, Any]:
+        with self.db.connect() as conn:
+            row = conn.execute(
+                "SELECT config_json FROM plugins_state WHERE plugin_id = ?", (plugin_id,)
+            ).fetchone()
+        if row is None:
+            return {}
+        return json.loads(row["config_json"] or "{}")
 
     def list_plugins(self) -> list[dict[str, Any]]:
         with self.db.connect() as conn:

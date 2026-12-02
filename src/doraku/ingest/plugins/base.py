@@ -18,6 +18,7 @@ class SyncOutcome(str, Enum):
     CONTENT_FETCH_FAILED = "content_fetch_failed"
     AUTH_EXPIRED = "auth_expired"
     RATE_LIMITED = "rate_limited"
+    DEPENDENCY_MISSING = "dependency_missing"
     UNAVAILABLE = "unavailable"
 
 

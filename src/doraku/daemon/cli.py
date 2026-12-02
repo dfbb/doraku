@@ -38,8 +38,26 @@ def main(argv: list[str] | None = None) -> int:
         help="Service action",
     )
 
+    cookies_p = sub.add_parser("cookies", help="Manage local Netscape cookie jars in runtime/state/cookies")
+    cookies_sub = cookies_p.add_subparsers(dest="cookies_action", required=True)
+    cookies_imp = cookies_sub.add_parser("import", help="Import a local Netscape cookies.txt file")
+    cookies_imp.add_argument("cookie_file", help="Path to Netscape cookies.txt")
+    cookies_imp.add_argument("--platform", default=None, help="Optional single platform filter")
+    cookies_sub.add_parser("status", help="Show non-secret cookie status per platform")
+
     args = parser.parse_args(argv)
     cfg = load_config()
+
+    if args.command == "cookies":
+        from doraku.ingest.cookies import CookieStore
+
+        store = CookieStore(cfg.state_dir)
+        if args.cookies_action == "import":
+            counts = store.import_netscape_file(Path(args.cookie_file), platform=args.platform)
+            print(json.dumps({"imported": counts, "statuses": store.all_statuses()}, ensure_ascii=False, indent=2))
+            return 0
+        print(json.dumps(store.all_statuses(), ensure_ascii=False, indent=2))
+        return 0
 
     if args.command == "serve":
         if args.host:

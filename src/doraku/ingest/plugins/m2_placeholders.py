@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from doraku.ingest.cookies import parse_netscape_cookies
 from doraku.ingest.plugins.base import (
     FetchedContent,
     HealthReport,
@@ -20,38 +21,7 @@ _M2_PLATFORMS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
 )
 
 
-def parse_netscape_cookies(cookie_file: Path) -> list[dict[str, Any]]:
-    path = Path(cookie_file)
-    if not path.exists():
-        return []
-    cookies: list[dict[str, Any]] = []
-    for raw_line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-        line = raw_line.strip()
-        if not line:
-            continue
-        http_only = False
-        if line.startswith("#HttpOnly_"):
-            http_only = True
-            line = line[len("#HttpOnly_") :]
-        elif line.startswith("#"):
-            continue
-        parts = line.split("\t")
-        if len(parts) < 7:
-            continue
-        domain, flag, cookie_path, secure, expires, name, value = parts[:7]
-        cookies.append(
-            {
-                "domain": domain,
-                "include_subdomains": flag.upper() == "TRUE",
-                "path": cookie_path,
-                "secure": secure.upper() == "TRUE",
-                "expires": int(expires) if expires.isdigit() else 0,
-                "name": name,
-                "value": value,
-                "http_only": http_only,
-            }
-        )
-    return cookies
+__all__ = ["M2PlaceholderPlugin", "create_m2_placeholder_plugins", "parse_netscape_cookies"]
 
 
 class M2PlaceholderPlugin:
