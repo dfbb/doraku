@@ -45,8 +45,23 @@ def main(argv: list[str] | None = None) -> int:
     cookies_imp.add_argument("--platform", default=None, help="Optional single platform filter")
     cookies_sub.add_parser("status", help="Show non-secret cookie status per platform")
 
+    tui_p = sub.add_parser("tui", help="Launch the Doraku Textual terminal workbench")
+    tui_p.add_argument("--url", default=None, help="Daemon base URL (default from config)")
+    tui_p.add_argument("--token", default=None, help="Bearer token (default from runtime/state/session.token)")
+
     args = parser.parse_args(argv)
     cfg = load_config()
+
+    if args.command == "tui":
+        from doraku.tui.app import DorakuTuiApp
+        from doraku.tui.client import DorakuHttpClient, resolve_tui_token
+
+        public_host = "127.0.0.1" if cfg.host in {"0.0.0.0", "::", ""} else cfg.host
+        base_url = args.url or f"http://{public_host}:{cfg.port}"
+        token = resolve_tui_token(cfg.runtime_dir, args.token)
+        client = DorakuHttpClient(base_url, token=token)
+        DorakuTuiApp(client).run()
+        return 0
 
     if args.command == "cookies":
         from doraku.ingest.cookies import CookieStore
