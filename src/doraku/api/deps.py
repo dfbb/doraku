@@ -1,0 +1,40 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+from fastapi import Request
+
+from doraku.agent.chat import ChatService
+from doraku.agent.works import WorkService
+from doraku.config import DorakuConfig
+from doraku.daemon.jobs import JobEventBus, JobRunner
+from doraku.daemon.scheduler import DaemonScheduler
+from doraku.ingest.plugins.rss import RssSourcePlugin
+from doraku.llm.router import LLMRouter
+from doraku.observability.logger import StructuredLogger
+from doraku.plugins.registry import PluginRegistry
+from doraku.storage.coordinator import StorageCoordinator
+from doraku.storage.db import Database
+
+
+@dataclass
+class DorakuContainer:
+    cfg: DorakuConfig
+    db: Database
+    coord: StorageCoordinator
+    logger: StructuredLogger
+    event_bus: JobEventBus
+    runner: JobRunner
+    scheduler: DaemonScheduler
+    registry: PluginRegistry
+    llm_router: LLMRouter
+    rss_plugin: RssSourcePlugin
+    work_service: WorkService
+    chat_service: ChatService
+    session_token: str = ""
+    extra: dict[str, Any] | None = None
+
+
+def get_container(request: Request) -> DorakuContainer:
+    return request.app.state.container

@@ -1,0 +1,325 @@
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import re
+from collections.abc import Callable
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import HTMLResponse
+from fastapi.staticfiles import StaticFiles
+
+from doraku.agent.chat import ChatService
+from doraku.agent.pi_config import sync_builtin_skills, write_pi_models_json
+from doraku.agent.pi_rpc import PiRpcClient, PiSandboxPolicy
+from doraku.agent.works import WorkService
+from doraku.api.auth import generate_session_token
+from doraku.api.deps import DorakuContainer
+from doraku.api.routers import (
+    chat_works,
+    feed,
+    jobs_logs,
+    onboarding,
+    proposals,
+    system,
+    widgets,
+    wiki,
+)
+from doraku.config import DorakuConfig
+from doraku.daemon.jobs import JobContext, JobEventBus, JobPhase, JobRunner
+from doraku.daemon.scheduler import DaemonScheduler
+from doraku.ingest.dedup import ingest_document
+from doraku.ingest.plugins.m2_placeholders import create_m2_placeholder_plugins
+from doraku.ingest.plugins.rss import RssSourcePlugin
+from doraku.llm.cold_start import run_cold_start_synthesis
+from doraku.llm.proposals import generate_proposals_for_documents
+from doraku.llm.rating import rate_document, screen_rss_batch
+from doraku.llm.recommend import build_today_recommendations
+from doraku.llm.router import LLMRouter
+from doraku.llm.wiki_compiler import compile_documents_incrementally
+from doraku.observability.logger import StructuredLogger
+from doraku.plugins.registry import PluginRegistry
+from doraku.storage.coordinator import StorageCoordinator
+from doraku.storage.db import Database
+from doraku.storage.markdown import parse_markdown_file
+
+_TOKEN_META_RE = re.compile(
+    r'(<meta\s+name=["\']doraku-token["\']\s+content=["\'])[^"\']*(["\'])',
+    re.IGNORECASE,
+)
+
+
+def _default_pi_factory(cfg: DorakuConfig, logger: StructuredLogger) -> Callable[[PiSandboxPolicy], PiRpcClient]:
+    def _build(sandbox: PiSandboxPolicy) -> PiRpcClient:
+        return PiRpcClient(
+            pi_bin=cfg.resolved_pi_bin(),
+            pi_config_dir=cfg.resolved_pi_config_dir(),
+            sandbox=sandbox,
+            logger=logger,
+        )
+
+    return _build
+
+
+def _register_job_handlers(container: DorakuContainer) -> None:
+    async def handle_onboarding_cold_start(ctx: JobContext) -> dict[str, Any]:
+        ctx.update_progress(1, 3, "Generating personal drafts from self blocks")
+        drafts = await run_cold_start_synthesis(container.coord, container.llm_router)
+        ctx.update_progress(2, 3, "Polling initial RSS metadata")
+        rss_res = await container.rss_plugin.list_new_items(cursor=None)
+        ingested_ids: list[str] = []
+        for item in rss_res.items[:300]:
+            r = ingest_document(
+                container.coord,
+                title=item.title,
+                body=item.summary or item.title,
+                source_type="rss",
+                channel="rss",
+                origin_ref=item.source_id or item.url,
+                author=item.author,
+                published_at=item.published_at,
+                canonical_url=item.url,
+            )
+            ingested_ids.append(r.doc_id)
+        focus_path = drafts["focus"]
+        focus_text = parse_markdown_file(focus_path).body if focus_path.exists() else ""
+        selected = await screen_rss_batch(container.db, container.llm_router, focus_text, max_selected=40)
+        for doc_id in selected[:20]:
+            await rate_document(container.coord, container.llm_router, doc_id)
+        ctx.update_progress(3, 3, "Cold start complete")
+        return {
+            "drafts": {k: str(v) for k, v in drafts.items()},
+            "rss_discovered": len(ingested_ids),
+            "rss_selected": len(selected),
+        }
+
+    async def handle_daily_rss(ctx: JobContext) -> dict[str, Any]:
+        list_res = await container.rss_plugin.list_new_items(cursor=None)
+        total = len(list_res.items)
+        ingested_ids: list[str] = []
+        for idx, item in enumerate(list_res.items, start=1):
+            item_key = item.external_id
+            if not ctx.is_phase_done(item_key, JobPhase.FETCHED):
+                fetched = await container.rss_plugin.fetch_item_content(item)
+                if fetched.outcome.value == "content_fetch_failed":
+                    ctx.mark_item_retry_pending(item_key, JobPhase.FETCHED, fetched.error)
+                    continue
+                ctx.mark_phase_done(item_key, JobPhase.FETCHED)
+            else:
+                fetched = await container.rss_plugin.fetch_item_content(item)
+
+            res = ingest_document(
+                container.coord,
+                title=fetched.title or item.title,
+                body=fetched.body or item.summary or item.title,
+                source_type="rss",
+                channel="rss",
+                origin_ref=item.source_id or item.url,
+                author=fetched.author or item.author,
+                published_at=fetched.published_at or item.published_at,
+                canonical_url=fetched.canonical_url or item.url,
+            )
+            ctx.mark_phase_done(item_key, JobPhase.CONVERTED, {"doc_id": res.doc_id})
+            ingested_ids.append(res.doc_id)
+            ctx.update_progress(idx, total, f"Synced {idx}/{total}")
+        return {"outcome": list_res.outcome.value, "ingested": len(ingested_ids), "errors": len(list_res.errors)}
+
+    async def handle_daily_digest(ctx: JobContext) -> dict[str, Any]:
+        container.coord.reconcile_external_edits()
+        with container.db.connect() as conn:
+            unrated = [
+                str(r["id"])
+                for r in conn.execute(
+                    """
+                    SELECT d.id FROM documents d
+                    LEFT JOIN ratings r ON r.doc_id = d.id
+                    WHERE d.is_self = 0 AND r.doc_id IS NULL
+                    ORDER BY d.created_at DESC LIMIT 30
+                    """
+                ).fetchall()
+            ]
+        for doc_id in unrated:
+            await rate_document(container.coord, container.llm_router, doc_id)
+        recs = await build_today_recommendations(container.coord, container.llm_router)
+        compiled = await compile_documents_incrementally(container.coord, container.llm_router, unrated)
+        props = await generate_proposals_for_documents(container.coord, container.llm_router, unrated)
+        return {
+            "rated": len(unrated),
+            "recommendations": len(recs),
+            "compiled": compiled,
+            "proposals": len(props),
+        }
+
+    container.runner.register_handler("onboarding_cold_start", handle_onboarding_cold_start)
+    container.runner.register_handler("daily_rss", handle_daily_rss)
+    container.runner.register_handler("daily_digest", handle_daily_digest)
+    container.runner.register_handler("sync_source", handle_daily_rss)
+
+
+def create_app(
+    cfg: DorakuConfig,
+    *,
+    llm_router: Any | None = None,
+    pi_factory: Callable[[PiSandboxPolicy], Any] | None = None,
+    static_dir: Path | None = None,
+    enable_scheduler_loop: bool = True,
+    acquire_lock: bool = True,
+) -> FastAPI:
+    db = Database(cfg.db_path)
+    coord = StorageCoordinator(cfg.vault_dir, cfg.runtime_dir, db)
+    logger = StructuredLogger(cfg.logs_dir, retention_days=cfg.log_retention_days, mirror_stdout=False)
+    event_bus = JobEventBus()
+    runner = JobRunner(db, logger, event_bus)
+    scheduler = DaemonScheduler(
+        db,
+        runner,
+        timezone_name=cfg.timezone,
+        daily_hour=cfg.daily_schedule_hour,
+        daily_minute=cfg.daily_schedule_minute,
+    )
+    registry = PluginRegistry(db)
+    resolved_router = llm_router or LLMRouter(cfg, cfg.runtime_dir, logger)
+    rss_plugin = RssSourcePlugin(db, logger)
+    resolved_pi_factory = pi_factory or _default_pi_factory(cfg, logger)
+    default_ep = cfg.strong_models.get(cfg.strong_default_model)
+    default_provider = default_ep.provider_name if default_ep else "sudocode-claude"
+
+    work_service = WorkService(
+        coord,
+        resolved_pi_factory,
+        logger,
+        default_provider=default_provider,
+        default_model=cfg.strong_default_model,
+    )
+    chat_service = ChatService(
+        coord,
+        db,
+        resolved_pi_factory,
+        logger,
+        default_provider=default_provider,
+        default_model=cfg.strong_default_model,
+    )
+    container = DorakuContainer(
+        cfg=cfg,
+        db=db,
+        coord=coord,
+        logger=logger,
+        event_bus=event_bus,
+        runner=runner,
+        scheduler=scheduler,
+        registry=registry,
+        llm_router=resolved_router,
+        rss_plugin=rss_plugin,
+        work_service=work_service,
+        chat_service=chat_service,
+    )
+    _register_job_handlers(container)
+
+    resolved_static = static_dir or (Path(__file__).resolve().parent / "static")
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        coord.ensure_vault_layout()
+        db.init_schema()
+        if acquire_lock:
+            coord.acquire_process_lock()
+        token = generate_session_token(cfg.state_dir)
+        container.session_token = token
+        app.state.session_token = token
+        app.state.container = container
+
+        sync_builtin_skills(cfg.vault_dir, cfg.resolved_builtin_skills_dir())
+        write_pi_models_json(cfg, cfg.resolved_pi_config_dir())
+
+        registry.register_source(rss_plugin)
+        for m2_plugin in create_m2_placeholder_plugins():
+            registry.register_source(m2_plugin)
+        registry.register_widget("today_reading", "Today Reading Widget", stage="M3")
+        registry.register_widget("pending_proposals", "Pending Proposals Widget", stage="M3")
+
+        runner.recover_interrupted_jobs()
+        scheduler.seed_default_schedules()
+
+        bg_task: asyncio.Task[None] | None = None
+        if enable_scheduler_loop:
+            async def _loop() -> None:
+                while True:
+                    try:
+                        scheduler.check_due_schedules()
+                        await runner.run_until_idle()
+                    except Exception as exc:
+                        logger.log("ERROR", "daemon.loop", f"scheduler loop error: {exc}")
+                    await asyncio.sleep(60.0)
+
+            bg_task = asyncio.create_task(_loop())
+
+        logger.log("INFO", "api.app", "doraku daemon started", detail={"host": cfg.host, "port": cfg.port})
+        try:
+            yield
+        finally:
+            if bg_task is not None:
+                bg_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await bg_task
+            if acquire_lock:
+                coord.release_process_lock()
+            logger.log("INFO", "api.app", "doraku daemon stopped")
+
+    app = FastAPI(title="Doraku Research & Writing Workbench", version="0.1.0", lifespan=lifespan)
+
+    app.include_router(system.router)
+    app.include_router(onboarding.router)
+    app.include_router(feed.router)
+    app.include_router(wiki.router)
+    app.include_router(proposals.router)
+    app.include_router(chat_works.router)
+    app.include_router(jobs_logs.router)
+    app.include_router(widgets.router)
+
+    assets_dir = resolved_static / "assets"
+    if assets_dir.exists():
+        app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+
+    def _render_spa_html(request: Request) -> HTMLResponse:
+        index_html = resolved_static / "index.html"
+        if not index_html.exists():
+            return HTMLResponse(
+                "<!doctype html><html><head><meta name='doraku-token' content='"
+                + getattr(request.app.state, "session_token", "")
+                + "'></head><body><h1>Doraku API Online</h1><p>Build web/ to serve WebGUI.</p></body></html>"
+            )
+        raw = index_html.read_text(encoding="utf-8")
+        tok = getattr(request.app.state, "session_token", "")
+        if _TOKEN_META_RE.search(raw):
+            injected = _TOKEN_META_RE.sub(rf"\g<1>{tok}\g<2>", raw, count=1)
+        else:
+            injected = raw.replace(
+                "</head>",
+                f'<meta name="doraku-token" content="{tok}"></head>',
+                1,
+            )
+        return HTMLResponse(injected)
+
+    @app.get("/", include_in_schema=False)
+    async def spa_root(request: Request) -> HTMLResponse:
+        return _render_spa_html(request)
+
+    @app.get("/{full_path:path}", include_in_schema=False)
+    async def spa_fallback(full_path: str, request: Request):
+        if full_path.startswith("api/"):
+            raise HTTPException(status_code=404, detail="API endpoint not found")
+        candidate = (resolved_static / full_path).resolve()
+        if (
+            resolved_static.exists()
+            and resolved_static.resolve() in candidate.parents
+            and candidate.is_file()
+        ):
+            from fastapi.responses import FileResponse
+
+            return FileResponse(candidate)
+        return _render_spa_html(request)
+
+    return app
