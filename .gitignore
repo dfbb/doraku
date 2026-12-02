@@ -24,6 +24,7 @@ __pycache__/
 web/node_modules/
 web/dist/
 src/doraku/api/static/
+dist/
 
 # OS / Editor
 .DS_Store

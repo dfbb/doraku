@@ -49,8 +49,19 @@ def main(argv: list[str] | None = None) -> int:
     tui_p.add_argument("--url", default=None, help="Daemon base URL (default from config)")
     tui_p.add_argument("--token", default=None, help="Bearer token (default from runtime/state/session.token)")
 
+    widget_p = sub.add_parser("widget", help="Launch the Doraku desktop Widget host")
+    widget_p.add_argument("widget_args", nargs=argparse.REMAINDER, help="Arguments passed to doraku-widget")
+
     args = parser.parse_args(argv)
     cfg = load_config()
+
+    if args.command == "widget":
+        from doraku.widget.cli import main as widget_main
+
+        extra = list(args.widget_args or [])
+        if extra and extra[0] == "--":
+            extra = extra[1:]
+        return widget_main(extra)
 
     if args.command == "tui":
         from doraku.tui.app import DorakuTuiApp

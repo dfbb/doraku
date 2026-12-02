@@ -36,6 +36,7 @@ dev = [
 
 [project.scripts]
 doraku = "doraku.daemon.cli:main"
+doraku-widget = "doraku.widget.cli:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/doraku"]
