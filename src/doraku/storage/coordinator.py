@@ -176,8 +176,12 @@ class StorageCoordinator:
                     missing.append(ref_label)
                     continue
                 blk_row = conn.execute(
-                    "SELECT 1 FROM doc_blocks WHERE doc_id = ? AND version = ? AND block_id = ?",
-                    (doc_id, version, anchor),
+                    """
+                    SELECT 1 FROM doc_blocks
+                    WHERE doc_id = ? AND version = ?
+                      AND (block_id = ? OR (? LIKE 't=%' AND timestamp = substr(?, 3)))
+                    """,
+                    (doc_id, version, anchor, anchor, anchor),
                 ).fetchone()
                 if not blk_row:
                     missing.append(ref_label)
