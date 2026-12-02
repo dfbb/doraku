@@ -87,11 +87,11 @@ def test_api_requires_bearer_token_and_exposes_core_contracts(tmp_path: Path):
         html = client.get("/").text
         assert f'content="{token}"' in html
 
-        # Plugins & M2 placeholders
+        # Plugins & M2 real bookmark plugins
         plugins = client.get("/api/v1/plugins", headers=headers).json()
-        assert any(p["id"] == "zhihu" and p["status"] == "planned_m2" for p in plugins)
+        assert any(p["id"] == "zhihu" and p["stage"] == "M2" and p["status"] in {"auth_required", "ready"} for p in plugins)
         diag = client.post("/api/v1/plugins/zhihu/diagnose", headers=headers).json()
-        assert diag["status"] == "planned_m2"
+        assert diag["status"] in {"auth_required", "ready"}
 
         # M3 Widget card contracts
         cards = client.get("/api/v1/widgets/cards", headers=headers).json()

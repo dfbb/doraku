@@ -74,10 +74,9 @@ class DaemonScheduler:
     def seed_default_schedules(self) -> None:
         with self.db.connect() as conn:
             existing = {r["name"] for r in conn.execute("SELECT name FROM schedules").fetchall()}
-        if "daily_rss" not in existing:
-            self.seed_schedule("daily_rss")
-        if "daily_digest" not in existing:
-            self.seed_schedule("daily_digest")
+        for name in ("daily_rss", "daily_bookmarks", "daily_search", "daily_digest"):
+            if name not in existing:
+                self.seed_schedule(name)
 
     def list_due_prediction_ids(self, as_of: date | None = None) -> list[str]:
         ref_date = (as_of or _utc_now().astimezone(self.tz).date()).isoformat()

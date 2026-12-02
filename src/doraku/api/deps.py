@@ -10,7 +10,9 @@ from doraku.agent.works import WorkService
 from doraku.config import DorakuConfig
 from doraku.daemon.jobs import JobEventBus, JobRunner
 from doraku.daemon.scheduler import DaemonScheduler
+from doraku.ingest.cookies import CookieStore
 from doraku.ingest.plugins.rss import RssSourcePlugin
+from doraku.ingest.search import ActiveSearchPlugin
 from doraku.llm.router import LLMRouter
 from doraku.observability.logger import StructuredLogger
 from doraku.plugins.registry import PluginRegistry
@@ -30,6 +32,8 @@ class DorakuContainer:
     registry: PluginRegistry
     llm_router: LLMRouter
     rss_plugin: RssSourcePlugin
+    cookie_store: CookieStore
+    active_search_plugin: ActiveSearchPlugin
     work_service: WorkService
     chat_service: ChatService
     session_token: str = ""

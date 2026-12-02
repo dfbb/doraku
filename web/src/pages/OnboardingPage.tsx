@@ -13,12 +13,27 @@ interface PluginInfo {
   id: string;
   display_name: string;
   stage: string;
+  enabled: boolean;
   status: string;
+  config?: Record<string, unknown>;
+}
+
+interface CredentialStatus {
+  platform: string;
+  valid_count: number;
+  expired_count: number;
+  has_auth: boolean;
 }
 
 interface OnboardingPageProps {
   onOpenQuote: (docId: string, anchor: string) => void;
 }
+
+const BOOKMARK_CONFIG_HINTS: Record<string, { field: string; label: string; placeholder: string }> = {
+  zhihu: { field: "collection_ids", label: "收藏夹 ID（逗号分隔）", placeholder: "101, 202" },
+  youtube: { field: "playlist_ids", label: "播放列表 ID（默认 LL）", placeholder: "LL, WL" },
+  hackernews: { field: "username", label: "HN 用户名（公开收藏可免 Cookie）", placeholder: "pg" },
+};
 
 export function OnboardingPage({ onOpenQuote }: OnboardingPageProps) {
   const [ownerNames, setOwnerNames] = useState("");
@@ -29,17 +44,35 @@ export function OnboardingPage({ onOpenQuote }: OnboardingPageProps) {
   const [drafts, setDrafts] = useState<Record<string, DraftItem>>({});
   const [activeDraft, setActiveDraft] = useState<"methodology" | "worldview" | "focus">("methodology");
   const [plugins, setPlugins] = useState<PluginInfo[]>([]);
+  const [credStatus, setCredStatus] = useState<Record<string, CredentialStatus>>({});
+  const [pluginConfigInputs, setPluginConfigInputs] = useState<Record<string, string>>({});
   const [statusMsg, setStatusMsg] = useState("");
+  const [errorMsg, setErrorMsg] = useState("");
 
   async function loadAll() {
-    const [cfg, d, pl] = await Promise.all([
-      apiClient.get<{ owner_names: string[] }>("/api/v1/config"),
-      apiClient.get<Record<string, DraftItem>>("/api/v1/onboarding/drafts"),
-      apiClient.get<PluginInfo[]>("/api/v1/plugins"),
-    ]);
-    setOwnerNames((cfg.owner_names ?? []).join(", "));
-    setDrafts(d);
-    setPlugins(pl);
+    try {
+      const [cfg, d, pl, creds] = await Promise.all([
+        apiClient.get<{ owner_names: string[] }>("/api/v1/config"),
+        apiClient.get<Record<string, DraftItem>>("/api/v1/onboarding/drafts"),
+        apiClient.get<PluginInfo[]>("/api/v1/plugins"),
+        apiClient.get<Record<string, CredentialStatus>>("/api/v1/credentials/status"),
+      ]);
+      setOwnerNames((cfg.owner_names ?? []).join(", "));
+      setDrafts(d);
+      setPlugins(pl);
+      setCredStatus(creds);
+      const nextInputs: Record<string, string> = {};
+      for (const p of pl) {
+        const hint = BOOKMARK_CONFIG_HINTS[p.id];
+        if (!hint) continue;
+        const val = p.config?.[hint.field];
+        nextInputs[p.id] = Array.isArray(val) ? val.join(", ") : String(val ?? "");
+      }
+      setPluginConfigInputs(nextInputs);
+      setErrorMsg("");
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    }
   }
 
   useEffect(() => {
@@ -111,6 +144,88 @@ export function OnboardingPage({ onOpenQuote }: OnboardingPageProps) {
     void loadAll();
   }
 
+  async function handleCookieUpload(files: FileList | null) {
+    if (!files || files.length === 0) return;
+    try {
+      const form = new FormData();
+      form.append("file", files[0]);
+      const res = await apiClient.upload<{ imported: Record<string, number> }>(
+        "/api/v1/credentials/cookies/upload",
+        form,
+      );
+      const summary = Object.entries(res.imported)
+        .filter(([, cnt]) => cnt > 0)
+        .map(([k, cnt]) => `${k}:${cnt}`)
+        .join(" / ");
+      setStatusMsg(`Cookie 导入完成（仅保存在私密 runtime/state/cookies）：${summary || "无匹配平台"}`);
+      setErrorMsg("");
+      await loadAll();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  async function togglePluginEnabled(p: PluginInfo) {
+    try {
+      await apiClient.patch(`/api/v1/plugins/${p.id}`, { enabled: !p.enabled });
+      await loadAll();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  async function savePluginConfig(pluginId: string) {
+    const hint = BOOKMARK_CONFIG_HINTS[pluginId];
+    if (!hint) return;
+    const raw = (pluginConfigInputs[pluginId] ?? "").trim();
+    const value =
+      hint.field === "username"
+        ? raw
+        : raw
+            .split(/[,，]/)
+            .map((s) => s.trim())
+            .filter(Boolean);
+    try {
+      await apiClient.patch(`/api/v1/plugins/${pluginId}/config`, { config: { [hint.field]: value } });
+      setStatusMsg(`已保存 ${pluginId} 配置`);
+      setErrorMsg("");
+      await loadAll();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  async function diagnosePlugin(pluginId: string) {
+    try {
+      const res = await apiClient.post<{ status: string; message: string }>(`/api/v1/plugins/${pluginId}/diagnose`);
+      setStatusMsg(`${pluginId} 诊断结果：${res.status} — ${res.message}`);
+      setErrorMsg("");
+      await loadAll();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  async function syncPluginNow(pluginId: string) {
+    try {
+      const res = await apiClient.post<{ job_id: string }>(`/api/v1/sources/${pluginId}/sync`);
+      setStatusMsg(`已提交 ${pluginId} 同步任务（${res.job_id}）`);
+      setErrorMsg("");
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  async function triggerActiveSearch() {
+    try {
+      const res = await apiClient.post<{ job_id: string }>("/api/v1/search/active", {});
+      setStatusMsg(`已启动 GitHub / arXiv / X 主动搜索任务（${res.job_id}）`);
+      setErrorMsg("");
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    }
+  }
+
   const currentDraft = drafts[activeDraft];
   const citedRefs = Array.from(
     (currentDraft?.body ?? "").matchAll(/\[\[([A-Za-z0-9_-]+)@v\d+#([^\]]+)\]\]/g),
@@ -118,9 +233,12 @@ export function OnboardingPage({ onOpenQuote }: OnboardingPageProps) {
 
   return (
     <div className="workspace">
-      <h1 className="page-title">冷启动导入与个人档案确认</h1>
+      <h1 className="page-title">冷启动导入与全渠道来源管理</h1>
       {statusMsg && (
-        <p style={{ color: "var(--accent)", margin: "0 0 16px", fontWeight: 500 }}>{statusMsg}</p>
+        <p style={{ color: "var(--accent)", margin: "0 0 12px", fontWeight: 500 }}>{statusMsg}</p>
+      )}
+      {errorMsg && (
+        <p style={{ color: "var(--danger, #b42318)", margin: "0 0 12px", fontWeight: 500 }}>{errorMsg}</p>
       )}
 
       <div className="split-equal">
@@ -218,33 +336,91 @@ export function OnboardingPage({ onOpenQuote }: OnboardingPageProps) {
             </div>
           </div>
 
-          <div style={{ marginTop: "18px", paddingTop: "14px", borderTop: "1px solid var(--border-hairline)" }}>
+          <div style={{ marginTop: "18px", paddingTop: "14px", borderTop: "1px solid var(--border-hairline)", display: "flex", gap: "10px", flexWrap: "wrap" }}>
             <button type="button" className="btn-primary" onClick={() => void handleStartColdStart()}>
               启动冷启动三草案归纳与 RSS 初筛
+            </button>
+            <button type="button" className="btn-subtle" onClick={() => void triggerActiveSearch()}>
+              立即执行主动搜索（GitHub/arXiv/X）
             </button>
           </div>
 
           <div style={{ marginTop: "22px", paddingTop: "14px", borderTop: "1px solid var(--border-hairline)" }}>
-            <h3 style={{ margin: "0 0 8px", fontSize: "var(--text-body)" }}>来源插件状态（含 M2 平台占位）</h3>
+            <h3 style={{ margin: "0 0 8px", fontSize: "var(--text-body)" }}>社媒收藏 Cookie 凭据与来源插件（M2）</h3>
+            <div className="field-group" style={{ marginBottom: "12px" }}>
+              <label className="field-label" htmlFor="cookie-file">
+                上传浏览器导出的 Netscape cookies.txt（独立存放于 0600 私密目录，不入 Vault/日志）
+              </label>
+              <input
+                id="cookie-file"
+                type="file"
+                accept=".txt"
+                onChange={(e) => void handleCookieUpload(e.target.files)}
+              />
+            </div>
+
             <div style={{ fontSize: "var(--text-sm)" }}>
-              {plugins.map((p) => (
-                <div
-                  key={p.id}
-                  style={{
-                    display: "flex",
-                    justifyContent: "space-between",
-                    padding: "5px 0",
-                    borderBottom: "1px solid var(--border-hairline)",
-                  }}
-                >
-                  <span>
-                    {p.display_name}（{p.stage}）
-                  </span>
-                  <span className={p.status === "ready" || p.status === "healthy" ? "status-ok" : "status-warn"}>
-                    {p.status}
-                  </span>
-                </div>
-              ))}
+              {plugins.map((p) => {
+                const hint = BOOKMARK_CONFIG_HINTS[p.id];
+                const cred = credStatus[p.id];
+                return (
+                  <div
+                    key={p.id}
+                    style={{
+                      padding: "8px 0",
+                      borderBottom: "1px solid var(--border-hairline)",
+                    }}
+                  >
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px" }}>
+                      <label style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+                        <input
+                          type="checkbox"
+                          checked={p.enabled}
+                          onChange={() => void togglePluginEnabled(p)}
+                        />
+                        <span>
+                          {p.display_name}（{p.stage}）
+                        </span>
+                      </label>
+                      <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+                        {cred && (
+                          <span style={{ color: "var(--text-muted)" }}>
+                            Cookie: {cred.valid_count} 有效
+                          </span>
+                        )}
+                        <span className={p.status === "ready" || p.status === "healthy" ? "status-ok" : "status-warn"}>
+                          {p.status}
+                        </span>
+                        <button type="button" className="btn-subtle" onClick={() => void diagnosePlugin(p.id)}>
+                          诊断
+                        </button>
+                        {(p.stage === "M2" || p.id === "rss") && (
+                          <button type="button" className="btn-subtle" onClick={() => void syncPluginNow(p.id)}>
+                            同步
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    {hint && (
+                      <div style={{ display: "flex", gap: "6px", marginTop: "6px", alignItems: "center" }}>
+                        <input
+                          className="input"
+                          style={{ flex: 1 }}
+                          aria-label={hint.label}
+                          placeholder={hint.placeholder}
+                          value={pluginConfigInputs[p.id] ?? ""}
+                          onChange={(e) =>
+                            setPluginConfigInputs((prev) => ({ ...prev, [p.id]: e.target.value }))
+                          }
+                        />
+                        <button type="button" className="btn-subtle" onClick={() => void savePluginConfig(p.id)}>
+                          保存配置
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           </div>
         </section>

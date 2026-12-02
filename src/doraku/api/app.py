@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 import re
 from collections.abc import Callable
 from contextlib import asynccontextmanager
@@ -24,6 +25,7 @@ from doraku.api.routers import (
     jobs_logs,
     onboarding,
     proposals,
+    sources_m2,
     system,
     widgets,
     wiki,
@@ -31,14 +33,18 @@ from doraku.api.routers import (
 from doraku.config import DorakuConfig
 from doraku.daemon.jobs import JobContext, JobEventBus, JobPhase, JobRunner
 from doraku.daemon.scheduler import DaemonScheduler
+from doraku.ingest.cookies import SUPPORTED_COOKIE_PLATFORMS, CookieStore
 from doraku.ingest.dedup import ingest_document
-from doraku.ingest.plugins.m2_placeholders import create_m2_placeholder_plugins
+from doraku.ingest.plugins.base import AgentReachAdapter
+from doraku.ingest.plugins.bookmarks import create_bookmark_plugins, sync_bookmark_source
 from doraku.ingest.plugins.rss import RssSourcePlugin
+from doraku.ingest.search import ActiveSearchPlugin, run_active_search
 from doraku.llm.cold_start import run_cold_start_synthesis
 from doraku.llm.proposals import generate_proposals_for_documents
 from doraku.llm.rating import rate_document, screen_rss_items
 from doraku.llm.recommend import build_today_recommendations
 from doraku.llm.router import LLMRouter
+from doraku.llm.search_queries import SearchQueryPlan
 from doraku.llm.wiki_compiler import compile_documents_incrementally
 from doraku.observability.logger import StructuredLogger
 from doraku.plugins.registry import PluginRegistry
@@ -199,10 +205,59 @@ def _register_job_handlers(container: DorakuContainer) -> None:
             "proposals": len(props),
         }
 
+    async def handle_daily_bookmarks(ctx: JobContext) -> dict[str, Any]:
+        results: dict[str, Any] = {}
+        enabled_map = {p["plugin_id"]: p["enabled"] for p in container.registry.list_plugins()}
+        for pid in SUPPORTED_COOKIE_PLATFORMS:
+            if not enabled_map.get(pid, False):
+                continue
+            plugin = container.registry.get_source(pid)
+            if plugin is None:
+                continue
+            results[pid] = await sync_bookmark_source(container.coord, container.db, plugin, ctx=ctx)
+        return {"platforms": results, "synced_count": sum(int(v.get("ingested", 0)) for v in results.values())}
+
+    async def handle_active_search(ctx: JobContext) -> dict[str, Any]:
+        raw_queries = ctx.payload.get("queries")
+        custom_plans: list[SearchQueryPlan] | None = None
+        if isinstance(raw_queries, list):
+            custom_plans = [
+                SearchQueryPlan(
+                    platform=q["platform"],
+                    query=str(q["query"]),
+                    intent=str(q.get("intent") or "explore"),
+                    target_ref=str(q.get("target_ref") or ""),
+                    rationale=str(q.get("rationale") or ""),
+                )
+                for q in raw_queries
+            ]
+        return await run_active_search(
+            container.coord,
+            container.llm_router,
+            container.active_search_plugin,
+            platforms=ctx.payload.get("platforms"),
+            custom_queries=custom_plans,
+            limit_per_query=int(ctx.payload.get("limit_per_query") or 5),
+            rate_new=bool(ctx.payload.get("rate_new", True)),
+        )
+
+    async def handle_sync_source(ctx: JobContext) -> dict[str, Any]:
+        source_id = str(ctx.payload.get("source_id") or "").strip()
+        if source_id == "active_search":
+            return await handle_active_search(ctx)
+        if source_id in SUPPORTED_COOKIE_PLATFORMS:
+            plugin = container.registry.get_source(source_id)
+            if plugin is not None:
+                return await sync_bookmark_source(container.coord, container.db, plugin, ctx=ctx)
+        return await handle_daily_rss(ctx)
+
     container.runner.register_handler("onboarding_cold_start", handle_onboarding_cold_start)
     container.runner.register_handler("daily_rss", handle_daily_rss)
+    container.runner.register_handler("daily_bookmarks", handle_daily_bookmarks)
+    container.runner.register_handler("daily_search", handle_active_search)
+    container.runner.register_handler("active_search", handle_active_search)
     container.runner.register_handler("daily_digest", handle_daily_digest)
-    container.runner.register_handler("sync_source", handle_daily_rss)
+    container.runner.register_handler("sync_source", handle_sync_source)
 
 
 def create_app(
@@ -229,6 +284,20 @@ def create_app(
     registry = PluginRegistry(db)
     resolved_router = llm_router or LLMRouter(cfg, cfg.runtime_dir, logger)
     rss_plugin = RssSourcePlugin(db, logger)
+    cookie_fallback_env = os.environ.get("DORAKU_COOKIE_FILE", "").strip()
+    cookie_store = CookieStore(
+        cfg.state_dir,
+        fallback_cookie_file=Path(cookie_fallback_env) if cookie_fallback_env else None,
+    )
+    agent_reach_adapter = AgentReachAdapter(cfg.resolved_agent_reach_home(), logger)
+    active_search_plugin = ActiveSearchPlugin(agent_reach_adapter, logger)
+    bookmark_plugins = create_bookmark_plugins(
+        db,
+        cookie_store,
+        registry,
+        logger,
+        agent_reach=agent_reach_adapter,
+    )
     resolved_pi_factory = pi_factory or _default_pi_factory(cfg, logger)
     default_ep = cfg.strong_models.get(cfg.strong_default_model)
     default_provider = default_ep.provider_name if default_ep else "sudocode-claude"
@@ -262,6 +331,8 @@ def create_app(
         registry=registry,
         llm_router=resolved_router,
         rss_plugin=rss_plugin,
+        cookie_store=cookie_store,
+        active_search_plugin=active_search_plugin,
         work_service=work_service,
         chat_service=chat_service,
     )
@@ -283,9 +354,12 @@ def create_app(
         sync_builtin_skills(cfg.vault_dir, cfg.resolved_builtin_skills_dir())
         write_pi_models_json(cfg, cfg.resolved_pi_config_dir())
 
-        registry.register_source(rss_plugin)
-        for m2_plugin in create_m2_placeholder_plugins():
-            registry.register_source(m2_plugin)
+        registry.register_source(rss_plugin, initial_status="ready", default_enabled=True)
+        for bm_plugin in bookmark_plugins:
+            st = cookie_store.platform_status(bm_plugin.plugin_id)
+            init_status = "ready" if st["has_auth"] else "auth_required"
+            registry.register_source(bm_plugin, initial_status=init_status, default_enabled=False)
+        registry.register_source(active_search_plugin, initial_status="ready", default_enabled=True)
         registry.register_widget("today_reading", "Today Reading Widget", stage="M3")
         registry.register_widget("pending_proposals", "Pending Proposals Widget", stage="M3")
 
@@ -320,6 +394,7 @@ def create_app(
     app = FastAPI(title="Doraku Research & Writing Workbench", version="0.1.0", lifespan=lifespan)
 
     app.include_router(system.router)
+    app.include_router(sources_m2.router)
     app.include_router(onboarding.router)
     app.include_router(feed.router)
     app.include_router(wiki.router)
