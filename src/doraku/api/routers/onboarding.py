@@ -63,7 +63,7 @@ def _parse_owner_names(raw: str) -> list[str]:
                 return [str(x).strip() for x in loaded if str(x).strip()]
         except json.JSONDecodeError:
             pass
-    return [part.strip() for part in re.split(r"[,，;\n]+", text) if part.strip()]
+    return [part.strip() for part in re.split(r"[,，;；\n]+", text) if part.strip()]
 
 
 def _validate_upload_relative_path(raw_rel: str) -> Path:
@@ -208,6 +208,8 @@ async def import_personal_dir_endpoint(
     )
     try:
         run_id = c.pipeline.start_personal_import(target_dir, owner_names=resolved_owners)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except (FileNotFoundError, NotADirectoryError, PermissionError, ValueError, OSError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -261,6 +263,9 @@ async def upload_personal_dir_endpoint(
         if not scanned:
             raise ValueError("No supported personal documents found in uploaded files")
         run_id = c.pipeline.start_personal_import(staging_dir, owner_names=effective_owner_names)
+    except RuntimeError as exc:
+        shutil.rmtree(staging_dir, ignore_errors=True)
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except (FileNotFoundError, NotADirectoryError, PermissionError, ValueError, OSError) as exc:
         shutil.rmtree(staging_dir, ignore_errors=True)
         raise HTTPException(status_code=400, detail=str(exc)) from exc

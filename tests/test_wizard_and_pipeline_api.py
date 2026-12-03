@@ -660,3 +660,65 @@ async def test_personal_dir_upload_failure_cleans_staging_and_preserves_owner_na
             if (cfg.runtime_dir / "config.yaml").exists():
                 reloaded = load_config(cfg.runtime_dir)
                 assert reloaded.owner_names == ["方汉"]
+
+
+@pytest.mark.asyncio
+async def test_personal_dir_upload_parses_fullwidth_semicolon_and_rejects_concurrent_409(tmp_path: Path):
+    app, cfg = _build_app(tmp_path)
+    async with app.router.lifespan_context(app):
+        headers = _auth_headers(tmp_path)
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            resp = await client.post(
+                "/api/v1/onboarding/personal-dir/upload",
+                files=[("files", ("note.md", b"# Note\n\nContent.", "text/markdown"))],
+                data={"relative_paths": ["think/note.md"], "owner_names": "方汉；Han"},
+                headers=headers,
+            )
+            assert resp.status_code == 200
+            data = resp.json()
+            assert data["owner_names"] == ["方汉", "Han"]
+            assert app.state.container.cfg.owner_names == ["方汉", "Han"]
+            assert load_config(cfg.runtime_dir).owner_names == ["方汉", "Han"]
+            await app.state.container.pipeline.wait_for_run(data["run_id"])
+
+            # Simulate an active personal import task -> both /upload and /import must return 409
+            gate = asyncio.Event()
+            busy_task = asyncio.create_task(gate.wait())
+            app.state.container.pipeline._personal_tasks["run_busy"] = busy_task
+            staging_root = cfg.runtime_dir / "staging"
+            try:
+                r_up_409 = await client.post(
+                    "/api/v1/onboarding/personal-dir/upload",
+                    files=[("files", ("note2.md", b"# Note2\n\nContent.", "text/markdown"))],
+                    data={"relative_paths": ["think/note2.md"], "owner_names": "方汉"},
+                    headers=headers,
+                )
+                assert r_up_409.status_code == 409
+                assert list(staging_root.iterdir()) == [Path(data["staging_dir"])]
+
+                personal_dir = tmp_path / "pdir_busy"
+                (personal_dir / "think").mkdir(parents=True)
+                (personal_dir / "think" / "a.md").write_text("hi", encoding="utf-8")
+                r_imp_409 = await client.post(
+                    "/api/v1/onboarding/personal-dir/import",
+                    json={"path": str(personal_dir), "owner_names": ["方汉"]},
+                    headers=headers,
+                )
+                assert r_imp_409.status_code == 409
+            finally:
+                gate.set()
+                await busy_task
+                app.state.container.pipeline._personal_tasks.pop("run_busy", None)
+
+            # Resuming an already completed run_id returns actual status ("completed") instead of "running"
+            completed_id = data["run_id"]
+            with app.state.container.db.connect() as conn:
+                conn.execute("UPDATE pipeline_runs SET status = 'completed' WHERE id = ?", (completed_id,))
+            res_done = await client.post(
+                "/api/v1/pipeline/resume",
+                json={"run_id": completed_id, "retry_failed": True},
+                headers=headers,
+            )
+            assert res_done.status_code == 200
+            assert res_done.json()["status"] == "completed"

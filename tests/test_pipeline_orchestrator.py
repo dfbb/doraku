@@ -1165,3 +1165,196 @@ async def test_crawl_bookmark_source_redacts_secrets_in_sources_last_error(tmp_p
     assert "Z_C0_SECRET" not in src_row["last_error"]
     assert "[REDACTED]" in src_row["last_error"]
 
+
+@pytest.mark.asyncio
+async def test_start_personal_import_rejects_concurrent_and_supersedes_awaiting_media(tmp_path: Path):
+    _, db, coord, logger, bus, registry, rss_plugin = _make_env(tmp_path)
+    personal_dir = tmp_path / "personal"
+    (personal_dir / "think").mkdir(parents=True)
+    (personal_dir / "think" / "note.md").write_text("个人底层思考内容。\n", encoding="utf-8")
+
+    stage_a_gate = asyncio.Event()
+    wait_first = {"enabled": True}
+
+    class _SlowPersonalRouter:
+        async def complete_json(self, prompt: str, schema: Any, **kwargs: Any) -> Any:
+            if schema is SelfMapExtract:
+                if wait_first["enabled"]:
+                    await stage_a_gate.wait()
+                return SelfMapExtract(methods=["方法"], worldview_points=["观点"], focus_topics=["AI"])
+            if schema is PersonalCoreOutput:
+                with db.connect() as conn:
+                    row = conn.execute("SELECT id FROM documents WHERE is_self = 1 LIMIT 1").fetchone()
+                cite = f"[[{row['id']}@v1#p01]]"
+                return PersonalCoreOutput(methodology_md=f"# 方法\n- {cite}\n", worldview_md=f"# 世界观\n- {cite}\n")
+            raise AssertionError(f"Unexpected schema: {schema}")
+
+    orch = PipelineOrchestrator(db, coord, logger, bus, registry, rss_plugin, _SlowPersonalRouter(), crawl_lock=asyncio.Lock())
+    run1 = orch.start_personal_import(personal_dir, owner_names=["方汉"])
+    await asyncio.sleep(0.02)
+
+    # Concurrent personal import while _personal_tasks is live must raise RuntimeError
+    with pytest.raises(RuntimeError, match="already running"):
+        orch.start_personal_import(personal_dir, owner_names=["方汉"])
+
+    stage_a_gate.set()
+    st1 = await orch.wait_for_run(run1)
+    assert st1["status"] == "awaiting_media"
+
+    # Starting a second personal import supersedes the old awaiting_media run
+    wait_first["enabled"] = False
+    run2 = orch.start_personal_import(personal_dir, owner_names=["方汉"])
+    assert run2 != run1
+    st1_after = orch.get_status(run1)
+    assert st1_after["status"] == "completed"
+    st2 = await orch.wait_for_run(run2)
+    assert st2["status"] == "awaiting_media"
+
+
+@pytest.mark.asyncio
+async def test_resume_unfinished_runs_explicit_completed_run_is_noop(tmp_path: Path):
+    _, db, coord, logger, bus, registry, rss_plugin = _make_env(tmp_path)
+    now = datetime.now(timezone.utc).isoformat()
+    with db.connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO pipeline_runs(id, kind, status, config_json, current_stage, created_at, started_at, finished_at, updated_at)
+            VALUES ('run_done', 'sync_and_compile', 'completed', ?, 'completed', ?, ?, ?, ?)
+            """,
+            (json.dumps({"sources": ["zhihu"], "media_started": True, "stage_a_done": True}), now, now, now, now),
+        )
+        conn.execute(
+            """
+            INSERT INTO pipeline_checkpoints(run_id, lane, stage, item_key, source_id, status, detail_json, error_msg, retry_count, updated_at)
+            VALUES ('run_done', 'compile', 'digest', 'today', '', 'done', '{}', '', 0, ?)
+            """,
+            (now,),
+        )
+
+    class _FailIfCalledRouter:
+        async def complete_json(self, prompt: str, schema: Any, **kwargs: Any) -> Any:
+            raise AssertionError("LLM must NOT be called when resuming an already completed run")
+
+    orch = PipelineOrchestrator(db, coord, logger, bus, registry, rss_plugin, _FailIfCalledRouter(), crawl_lock=asyncio.Lock())
+    resumed = await orch.resume_unfinished_runs(run_id="run_done", retry_failed=True)
+    assert resumed == []
+    st = orch.get_status("run_done")
+    assert st["status"] == "completed"
+    assert st["finished_at"] == now
+
+
+@pytest.mark.asyncio
+async def test_retry_checkpoint_compiles_affected_topics_and_rebuilds_index(tmp_path: Path):
+    _, db, coord, logger, bus, registry, rss_plugin = _make_env(tmp_path)
+    items = [
+        ItemRef(external_id="zh:retry1", title="失败后重试文章", url="https://zhuanlan.zhihu.com/p/retry1", source_id="zhihu"),
+    ]
+    should_fail = {"zh:retry1": True}
+
+    class _RetryZhihu:
+        plugin_id = "zhihu"
+        display_name = "Zhihu"
+        stage = "M2"
+
+        async def check_health(self) -> HealthReport:
+            return HealthReport(plugin_id="zhihu", status="ready")
+
+        async def list_new_items(self, cursor: str | None) -> ListResult:
+            return ListResult(outcome=SyncOutcome.SUCCESS, items=list(items), next_cursor="zh_r1")
+
+        async def fetch_item_content(self, item: ItemRef) -> FetchedContent:
+            if should_fail.get(item.external_id):
+                return FetchedContent(outcome=SyncOutcome.CONTENT_FETCH_FAILED, error="transient 503")
+            return FetchedContent(
+                outcome=SyncOutcome.SUCCESS,
+                title=item.title,
+                body="# 重试成功\n\nAgent Retry 专题的关键技术实践。\n",
+                canonical_url=item.url,
+            )
+
+    registry.register_source(_RetryZhihu(), initial_status="ready", default_enabled=True)
+
+    class _TopicRouter:
+        async def complete_json(self, prompt: str, schema: Any, **kwargs: Any) -> Any:
+            if schema is RatingOutput:
+                return RatingOutput(score=5, reason="very good")
+            if schema is DocumentExtractOutput:
+                import re
+                m = re.search(r"\[\[([A-Za-z0-9_]+)@v\d+#([^\]]+)\]\]", prompt)
+                cite = f"[[{m.group(1)}@v1#{m.group(2)}]]" if m else ""
+                return DocumentExtractOutput(topics=["agent-retry"], key_facts=[f"Retry Fact {cite}"], summary="s")
+            if schema is TopicCompileOutput:
+                import re
+                m = re.search(r"\[\[([A-Za-z0-9_]+@v\d+#[^\]]+)\]\]", prompt)
+                cite = f"[[{m.group(1)}]]" if m else ""
+                return TopicCompileOutput(title="Agent Retry", body_md=f"# Agent Retry\n\n- {cite}\n")
+            if schema is CurrentFocusOutput:
+                return CurrentFocusOutput(focus_current=["Agent Retry"])
+            if schema is RecommendRankOutput:
+                return RecommendRankOutput(items=[])
+            return ProposalCheckOutput(material_change=False)
+
+    orch = PipelineOrchestrator(db, coord, logger, bus, registry, rss_plugin, _TopicRouter(), crawl_lock=asyncio.Lock())
+    run_id = orch.start_media_pipeline(sources=["zhihu"])
+    st_fail = await orch.wait_for_run(run_id)
+    assert st_fail["status"] == "completed_with_errors"
+    topic_file = coord.vault_dir / "wiki" / "topics" / "agent-retry.md"
+    assert not topic_file.exists()
+
+    should_fail["zh:retry1"] = False
+    retried = await orch.retry_checkpoint(run_id, "crawl_item", "zhihu:zh:retry1")
+    assert retried["checkpoint"]["status"] == "done"
+    assert retried["run"]["status"] == "completed"
+    assert topic_file.exists()
+    assert "agent-retry" in (coord.vault_dir / "wiki" / "index.md").read_text(encoding="utf-8")
+
+
+@pytest.mark.asyncio
+async def test_get_status_empty_sources_completed_and_multisource_discovering(tmp_path: Path):
+    _, db, coord, logger, bus, registry, rss_plugin = _make_env(tmp_path)
+
+    class _NoopFocusRouter:
+        async def complete_json(self, prompt: str, schema: Any, **kwargs: Any) -> Any:
+            if schema is CurrentFocusOutput:
+                return CurrentFocusOutput(focus_current=["Empty"])
+            if schema is RecommendRankOutput:
+                return RecommendRankOutput(items=[])
+            return ProposalCheckOutput(material_change=False)
+
+    orch = PipelineOrchestrator(db, coord, logger, bus, registry, rss_plugin, _NoopFocusRouter(), crawl_lock=asyncio.Lock())
+    run_empty = orch.start_media_pipeline(sources=[])
+    st_empty = await orch.wait_for_run(run_empty)
+    assert st_empty["status"] == "completed"
+    assert st_empty["crawl"]["percent"] == 100.0
+    crawl_stage = {s["stage"]: s for s in st_empty["stages"]}["crawl"]
+    assert crawl_stage["status"] == "done"
+
+    # Multi-source discovering: rss crawl_item is done while zhihu crawl_list is still pending -> crawl stage must NOT be "done"
+    now = datetime.now(timezone.utc).isoformat()
+    with db.connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO pipeline_runs(id, kind, status, config_json, current_stage, created_at, started_at, updated_at)
+            VALUES ('run_multi', 'sync_and_compile', 'running', ?, 'crawl', ?, ?, ?)
+            """,
+            (json.dumps({"sources": ["rss", "zhihu"], "media_started": True, "stage_a_done": True}), now, now, now),
+        )
+        conn.execute(
+            """
+            INSERT INTO pipeline_checkpoints(run_id, lane, stage, item_key, source_id, status, detail_json, error_msg, retry_count, updated_at)
+            VALUES ('run_multi', 'crawl', 'crawl_item', 'rss_feed:src1', 'rss', 'done', '{"entries_indexed": 5}', '', 0, ?)
+            """,
+            (now,),
+        )
+        conn.execute(
+            """
+            INSERT INTO pipeline_checkpoints(run_id, lane, stage, item_key, source_id, status, detail_json, error_msg, retry_count, updated_at)
+            VALUES ('run_multi', 'crawl', 'crawl_list', 'zhihu', 'zhihu', 'pending', '{}', '', 0, ?)
+            """,
+            (now,),
+        )
+
+    st_multi = orch.get_status("run_multi")
+    multi_crawl_stage = {s["stage"]: s for s in st_multi["stages"]}["crawl"]
+    assert multi_crawl_stage["status"] == "running"
+

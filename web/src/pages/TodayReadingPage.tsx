@@ -101,6 +101,18 @@ interface RssEntriesResponse {
 
 type ReadingSubTab = "feed" | "rss";
 
+export const RSS_PAGE_SIZE = 100;
+
+export function mergeRssEntriesPage<T extends { id: string }>(
+  prev: T[],
+  incoming: T[],
+  append: boolean,
+): T[] {
+  if (!append) return incoming;
+  const seen = new Set(prev.map((it) => it.id));
+  return [...prev, ...incoming.filter((it) => !seen.has(it.id))];
+}
+
 const STANCES = [
   ["unmarked", "未表态"],
   ["agree", "赞同"],
@@ -132,9 +144,11 @@ export function TodayReadingPage({
   const [rssSourceFilter, setRssSourceFilter] = useState("");
   const [rssQuery, setRssQuery] = useState("");
   const [rssLoading, setRssLoading] = useState(false);
+  const [rssLoadingMore, setRssLoadingMore] = useState(false);
   const [rssError, setRssError] = useState("");
   const [openingEntryId, setOpeningEntryId] = useState<string | null>(null);
   const rssFilterInitRef = useRef(true);
+  const rssRequestSeqRef = useRef(0);
 
   async function loadFeed() {
     const [f, preds] = await Promise.all([
@@ -156,23 +170,43 @@ export function TodayReadingPage({
     }
   }
 
-  async function loadRssEntries(sourceId = rssSourceFilter, queryText = rssQuery) {
-    setRssLoading(true);
+  async function loadRssEntries(
+    sourceId = rssSourceFilter,
+    queryText = rssQuery,
+    options?: { offset?: number; append?: boolean },
+  ) {
+    const append = Boolean(options?.append);
+    const offset = options?.offset ?? (append ? rssEntries.length : 0);
+    const seq = ++rssRequestSeqRef.current;
+    if (append) {
+      setRssLoadingMore(true);
+    } else {
+      setRssLoading(true);
+    }
     setRssError("");
     try {
-      const params = new URLSearchParams({ limit: "100", offset: "0" });
+      const params = new URLSearchParams({
+        limit: String(RSS_PAGE_SIZE),
+        offset: String(offset),
+      });
       if (sourceId.trim()) params.set("source_id", sourceId.trim());
       if (queryText.trim()) params.set("q", queryText.trim());
       const resp = await apiClient.get<RssEntriesResponse>(`/api/v1/rss/entries?${params.toString()}`);
-      setRssEntries(resp.items ?? []);
+      if (seq !== rssRequestSeqRef.current) return;
+      const incoming = resp.items ?? [];
+      setRssEntries((prev) => mergeRssEntriesPage(prev, incoming, append));
       setRssFilteredTotal(resp.total ?? 0);
       if (!sourceId.trim() && !queryText.trim()) {
         setRssAllTotal(resp.total ?? 0);
       }
     } catch (err) {
+      if (seq !== rssRequestSeqRef.current) return;
       setRssError(err instanceof Error ? err.message : String(err));
     } finally {
-      setRssLoading(false);
+      if (seq === rssRequestSeqRef.current) {
+        setRssLoading(false);
+        setRssLoadingMore(false);
+      }
     }
   }
 
@@ -194,7 +228,7 @@ export function TodayReadingPage({
       return;
     }
     const timer = window.setTimeout(() => {
-      void loadRssEntries(rssSourceFilter, rssQuery);
+      void loadRssEntries(rssSourceFilter, rssQuery, { offset: 0, append: false });
     }, 200);
     return () => window.clearTimeout(timer);
   }, [rssSourceFilter, rssQuery]);
@@ -261,7 +295,9 @@ export function TodayReadingPage({
       setHighlightAnchor("");
       setNotice(`已按需抓取并入库：《${detail.title}》`);
       void loadFeed();
-      void loadRssEntries(rssSourceFilter, rssQuery);
+      if (rssEntries.length <= RSS_PAGE_SIZE) {
+        void loadRssEntries(rssSourceFilter, rssQuery, { offset: 0, append: false });
+      }
     } catch (err) {
       setRssError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -432,9 +468,22 @@ export function TodayReadingPage({
                   value={rssQuery}
                   onChange={(e) => setRssQuery(e.target.value)}
                 />
-                <span className="badge-pill tabular">
-                  {rssLoading ? "加载中…" : `共 ${rssFilteredTotal} 条`}
-                </span>
+                <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+                  <span className="badge-pill tabular">
+                    {rssLoading ? "加载中…" : `共 ${rssFilteredTotal} 条`}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn-subtle"
+                    disabled={rssLoading || rssLoadingMore}
+                    onClick={() => {
+                      void loadRssSources();
+                      void loadRssEntries(rssSourceFilter, rssQuery, { offset: 0, append: false });
+                    }}
+                  >
+                    刷新标题
+                  </button>
+                </div>
               </div>
 
               {rssError && <div className="notice-banner" data-tone="err">{rssError}</div>}
@@ -490,6 +539,25 @@ export function TodayReadingPage({
                       </article>
                     );
                   })}
+                  {rssEntries.length < rssFilteredTotal && (
+                    <div style={{ marginTop: "16px", display: "flex", justifyContent: "center" }}>
+                      <button
+                        type="button"
+                        className="btn-subtle"
+                        disabled={rssLoading || rssLoadingMore}
+                        onClick={() =>
+                          void loadRssEntries(rssSourceFilter, rssQuery, {
+                            offset: rssEntries.length,
+                            append: true,
+                          })
+                        }
+                      >
+                        {rssLoadingMore
+                          ? "加载中…"
+                          : `加载更多（已显示 ${rssEntries.length} / ${rssFilteredTotal}）`}
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
             </div>

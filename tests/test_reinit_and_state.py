@@ -421,3 +421,42 @@ def test_cli_parses_reinit_flag_on_serve_and_service_start(monkeypatch: pytest.M
 
     with pytest.raises(SystemExit):
         cli_mod.main(["service", "stop", "--reinit"])
+
+
+def test_reinit_then_seed_default_schedules_restores_next_run_at(tmp_path: Path):
+    from datetime import datetime, timedelta
+    from doraku.daemon.jobs import JobEventBus, JobRunner
+    from doraku.daemon.scheduler import DaemonScheduler
+    from doraku.observability.logger import StructuredLogger
+
+    cfg = DorakuConfig(vault_dir=tmp_path / "vault", runtime_dir=tmp_path / "rt")
+    save_config(cfg)
+    db = Database(cfg.db_path)
+    db.init_schema()
+    logger = StructuredLogger(cfg.logs_dir, mirror_stdout=False)
+    runner = JobRunner(db, logger, JobEventBus())
+
+    sched = DaemonScheduler(db, runner)
+    sched.seed_default_schedules()
+
+    reinit_workspace(cfg, acquire_lock=False)
+    with db.connect() as conn:
+        rows_after_reinit = conn.execute("SELECT name, next_run_at FROM schedules").fetchall()
+        assert len(rows_after_reinit) == 4
+        assert all(r["next_run_at"] is None for r in rows_after_reinit)
+
+    DaemonScheduler(db, runner).seed_default_schedules()
+    with db.connect() as conn:
+        rows_after_seed = {
+            str(r["name"]): r["next_run_at"]
+            for r in conn.execute("SELECT name, next_run_at FROM schedules").fetchall()
+        }
+    expected = {"daily_rss", "daily_bookmarks", "daily_search", "daily_digest"}
+    assert set(rows_after_seed.keys()) == expected
+    for name in expected:
+        assert isinstance(rows_after_seed[name], str) and rows_after_seed[name].strip() != ""
+
+    # Confirm schedules actually fire when due after re-seeding
+    earliest = min(datetime.fromisoformat(str(v)) for v in rows_after_seed.values())
+    enqueued = DaemonScheduler(db, runner).check_due_schedules(now=earliest + timedelta(seconds=1))
+    assert len(enqueued) == 4

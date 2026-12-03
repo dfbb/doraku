@@ -196,6 +196,15 @@ export function formatCookieBadge(cred?: CredentialStatus): { text: string; tone
   return { text: "未登录", tone: "warn" };
 }
 
+export function getAgentReachButtonLabels(hasAuth?: boolean): {
+  loginLabel: string;
+  syncLabel: string;
+} {
+  return hasAuth
+    ? { loginLabel: "重新登录", syncLabel: "刷新登录态" }
+    : { loginLabel: "使用 Agent-Reach 登录", syncLabel: "同步登录态" };
+}
+
 function formatStageAChip(
   wizard: WizardStatusResponse | null,
   pipeline: PipelineStatusSnapshot | null,
@@ -397,7 +406,7 @@ export function OnboardingWizardFlow({
         form.append("files", item.file);
         form.append("relative_paths", item.relPath);
       }
-      form.append("owner_names", ownerNames);
+      form.append("owner_names", JSON.stringify(parseOwnerNamesInput(ownerNames)));
 
       const res = await apiClient.upload<{ run_id: string; staged_files: number }>(
         "/api/v1/onboarding/personal-dir/upload",
@@ -742,6 +751,11 @@ export function OnboardingWizardFlow({
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (msg.includes("409")) {
+        try {
+          await apiClient.post("/api/v1/onboarding/wizard/state", { wizard_completed: true });
+        } catch {
+          // best-effort: redirect to progress even if wizard state update fails
+        }
         setStatusMsg("后台抓取与编译任务已在运行中，即将跳转至运行进度视图。");
         onCompleteToProgress();
       } else {
@@ -1224,26 +1238,29 @@ export function OnboardingWizardFlow({
                     </div>
                   )}
 
-                  {isSocial && !cred?.has_auth && (
-                    <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
-                      <button
-                        type="button"
-                        className="btn-subtle"
-                        disabled={busyAction === `ar-login:${pid}`}
-                        onClick={() => void handleAgentReachLogin(pid)}
-                      >
-                        {busyAction === `ar-login:${pid}` ? "启动中..." : "使用 Agent-Reach 登录"}
-                      </button>
-                      <button
-                        type="button"
-                        className="btn-subtle"
-                        disabled={busyAction === `ar-sync:${pid}`}
-                        onClick={() => void handleAgentReachSync(pid)}
-                      >
-                        {busyAction === `ar-sync:${pid}` ? "同步中..." : "同步登录态"}
-                      </button>
-                    </div>
-                  )}
+                  {isSocial && (() => {
+                    const arLabels = getAgentReachButtonLabels(cred?.has_auth);
+                    return (
+                      <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
+                        <button
+                          type="button"
+                          className="btn-subtle"
+                          disabled={busyAction === `ar-login:${pid}`}
+                          onClick={() => void handleAgentReachLogin(pid)}
+                        >
+                          {busyAction === `ar-login:${pid}` ? "启动中..." : arLabels.loginLabel}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-subtle"
+                          disabled={busyAction === `ar-sync:${pid}`}
+                          onClick={() => void handleAgentReachSync(pid)}
+                        >
+                          {busyAction === `ar-sync:${pid}` ? "同步中..." : arLabels.syncLabel}
+                        </button>
+                      </div>
+                    );
+                  })()}
 
                   {mode === "manage" && (
                     <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>

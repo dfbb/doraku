@@ -2,11 +2,13 @@ import { describe, expect, it } from "vitest";
 import { parseDeepLink, shouldAutoEnterWizard } from "../api/deepLink";
 import {
   formatCookieBadge,
+  getAgentReachButtonLabels,
   isSupportedPersonalFilePath,
   normalizeUploadRelativePath,
   parseOwnerNamesInput,
   resolvePipelineSourcesFromPlugins,
 } from "../components/OnboardingWizardFlow";
+import { mergeRssEntriesPage } from "../pages/TodayReadingPage";
 import {
   computeBarSegments,
   filterCheckpoints,
@@ -60,6 +62,25 @@ describe("Wizard routing and progress helpers", () => {
       formatCookieBadge({ platform: "x", valid_count: 0, expired_count: 2, has_auth: false }),
     ).toEqual({ text: "已过期（2 条）", tone: "warn" });
     expect(formatCookieBadge(undefined)).toEqual({ text: "未登录", tone: "warn" });
+    expect(getAgentReachButtonLabels(false)).toEqual({
+      loginLabel: "使用 Agent-Reach 登录",
+      syncLabel: "同步登录态",
+    });
+    expect(getAgentReachButtonLabels(true)).toEqual({
+      loginLabel: "重新登录",
+      syncLabel: "刷新登录态",
+    });
+  });
+
+  it("merges paginated RSS entries without duplicates on append", () => {
+    const page1 = [{ id: "e1", title: "One" }, { id: "e2", title: "Two" }];
+    const page2 = [{ id: "e2", title: "Two" }, { id: "e3", title: "Three" }];
+    expect(mergeRssEntriesPage(page1, page2, true)).toEqual([
+      { id: "e1", title: "One" },
+      { id: "e2", title: "Two" },
+      { id: "e3", title: "Three" },
+    ]);
+    expect(mergeRssEntriesPage(page1, page2, false)).toEqual(page2);
   });
 });
 

@@ -403,6 +403,12 @@ class PipelineOrchestrator:
         run_id: str | None = None,
     ) -> str:
         """Scan source_dir (read-only), seed import + Stage A checkpoints, and start background execution."""
+        active_personal = [rid for rid, t in self._personal_tasks.items() if not t.done()]
+        if active_personal:
+            raise RuntimeError(
+                f"Personal import pipeline is already running (run_id={active_personal[0]})"
+            )
+
         scanned = scan_personal_directory(source_dir)
         resolved_run_id = run_id or new_id("run_")
         now = _utc_now_iso()
@@ -416,6 +422,17 @@ class PipelineOrchestrator:
             "media_started": False,
         }
         with self.db.connect() as conn:
+            conn.execute(
+                """
+                UPDATE pipeline_runs
+                SET status = 'completed',
+                    current_stage = CASE WHEN current_stage = 'awaiting_media' THEN 'completed' ELSE current_stage END,
+                    finished_at = COALESCE(finished_at, ?),
+                    updated_at = ?
+                WHERE id != ? AND status = 'awaiting_media'
+                """,
+                (now, now, resolved_run_id),
+            )
             existing = conn.execute("SELECT id FROM pipeline_runs WHERE id = ?", (resolved_run_id,)).fetchone()
             if existing is None:
                 conn.execute(
@@ -653,6 +670,27 @@ class PipelineOrchestrator:
             if cur_task is not None:
                 self._active_resume_tasks.discard(cur_task)
 
+    @staticmethod
+    def _has_work_for_run(
+        cfg: dict[str, Any],
+        cps: list[dict[str, Any]],
+        *,
+        retry_failed: bool,
+    ) -> tuple[bool, bool]:
+        allowed_statuses = ("pending", "running", "failed") if retry_failed else ("pending", "running")
+        has_personal_work = any(
+            c["stage"] in {"import_personal", "draft_me_core"} and c["status"] in allowed_statuses
+            for c in cps
+        )
+        has_open_media_cp = any(
+            c["stage"] in {"crawl_list", "crawl_item", "draft_focus", "rate", "extract", "compile_topic", "digest"}
+            and c["status"] in allowed_statuses
+            for c in cps
+        )
+        has_digest_cp = any(c["stage"] == "digest" for c in cps)
+        has_unseeded_media = bool(cfg.get("media_started")) and not has_digest_cp
+        return has_personal_work, (has_open_media_cp or has_unseeded_media)
+
     async def _resume_unfinished_runs_impl(
         self,
         *,
@@ -666,11 +704,6 @@ class PipelineOrchestrator:
                 if row is None:
                     raise KeyError(f"Unknown pipeline run: {run_id}")
                 rows = [dict(row)]
-                if row["status"] != "running":
-                    conn.execute(
-                        "UPDATE pipeline_runs SET status = 'running', finished_at = NULL, updated_at = ? WHERE id = ?",
-                        (now, run_id),
-                    )
             else:
                 rows = [
                     dict(r)
@@ -682,27 +715,30 @@ class PipelineOrchestrator:
         resumed_ids: list[str] = []
         tasks_to_await: list[asyncio.Task[None]] = []
         loop = asyncio.get_running_loop()
-        allowed_statuses = ("pending", "running", "failed") if retry_failed else ("pending", "running")
 
         for row in rows:
             rid = str(row["id"])
+            if run_id is not None and row["status"] == "completed":
+                continue
+
             cfg = json.loads(str(row["config_json"] or "{}"))
             with self.db.connect() as conn:
                 cps = [dict(c) for c in conn.execute("SELECT * FROM pipeline_checkpoints WHERE run_id = ?", (rid,)).fetchall()]
 
-            has_personal_work = any(
-                c["stage"] in {"import_personal", "draft_me_core"} and c["status"] in allowed_statuses
-                for c in cps
-            )
-            has_media_work = bool(cfg.get("media_started")) or any(
-                c["stage"] in {"crawl_list", "crawl_item", "draft_focus", "rate", "extract", "compile_topic", "digest"}
-                for c in cps
-            )
+            has_personal_work, has_media_work = self._has_work_for_run(cfg, cps, retry_failed=retry_failed)
 
             if not has_personal_work and not has_media_work:
-                # Re-sync and finalize if nothing remains
-                self._finalize_run_status(rid)
+                # Re-sync and finalize only if the run was still marked 'running'
+                if row["status"] == "running":
+                    self._finalize_run_status(rid)
                 continue
+
+            if row["status"] != "running":
+                with self.db.connect() as conn:
+                    conn.execute(
+                        "UPDATE pipeline_runs SET status = 'running', finished_at = NULL, updated_at = ? WHERE id = ?",
+                        (now, rid),
+                    )
 
             existing_p = self._personal_tasks.get(rid)
             has_live_personal = existing_p is not None and not existing_p.done()
@@ -1634,18 +1670,32 @@ class PipelineOrchestrator:
                         doc_ids.append(did)
         return doc_ids
 
-    def _collect_affected_topics(self, run_id: str) -> list[str]:
+    def _collect_affected_topics(self, run_id: str, *, doc_ids: list[str] | None = None) -> list[str]:
+        if doc_ids is not None and not doc_ids:
+            return []
         topics: list[str] = []
         seen: set[str] = set()
         with self.db.connect() as conn:
-            rows = conn.execute(
-                """
-                SELECT item_key, detail_json FROM pipeline_checkpoints
-                WHERE run_id = ? AND stage = 'extract' AND status = 'done'
-                ORDER BY item_key
-                """,
-                (run_id,),
-            ).fetchall()
+            if doc_ids is None:
+                rows = conn.execute(
+                    """
+                    SELECT item_key, detail_json FROM pipeline_checkpoints
+                    WHERE run_id = ? AND stage = 'extract' AND status = 'done'
+                    ORDER BY item_key
+                    """,
+                    (run_id,),
+                ).fetchall()
+            else:
+                placeholders = ",".join("?" for _ in doc_ids)
+                rows = conn.execute(
+                    f"""
+                    SELECT item_key, detail_json FROM pipeline_checkpoints
+                    WHERE run_id = ? AND stage = 'extract' AND status = 'done'
+                      AND item_key IN ({placeholders})
+                    ORDER BY item_key
+                    """,
+                    (run_id, *doc_ids),
+                ).fetchall()
             for r in rows:
                 detail = json.loads(str(r["detail_json"] or "{}"))
                 if "affected_topics" in detail and isinstance(detail["affected_topics"], list):
@@ -1692,6 +1742,8 @@ class PipelineOrchestrator:
         lane = str(cp["lane"])
         source_id = str(cp["source_id"] or "")
 
+        processed_doc_ids: list[str] = []
+
         if stage == "import_personal":
             owner_names = [str(n) for n in (cfg.get("owner_names") or []) if str(n).strip()]
             await self._execute_import_personal_cp(run_id, item_key, detail, owner_names)
@@ -1716,6 +1768,7 @@ class PipelineOrchestrator:
                 did = q.get_nowait()
                 if did:
                     await self._process_single_doc_compile(run_id, did, retry_failed=True)
+                    processed_doc_ids.append(did)
         elif stage == "crawl_item":
             if source_id == "rss" and item_key.startswith("rss_feed:"):
                 rss_src_id = item_key.split(":", 1)[1]
@@ -1746,12 +1799,14 @@ class PipelineOrchestrator:
                             did = q_single.get_nowait()
                             if did:
                                 await self._process_single_doc_compile(run_id, did, retry_failed=True)
+                                processed_doc_ids.append(did)
         elif stage == "draft_focus":
             await self._execute_draft_focus_cp(run_id)
         elif stage == "rate":
             await self._execute_rate_cp(run_id, item_key, source_id)
         elif stage == "extract":
             await self._execute_extract_cp(run_id, item_key, source_id)
+            processed_doc_ids.append(item_key)
         elif stage == "compile_topic":
             await self._execute_compile_topic_cp(run_id, item_key)
             self.coord.rebuild_index_md()
@@ -1759,6 +1814,23 @@ class PipelineOrchestrator:
             await self._execute_digest_cp(run_id)
         else:
             raise ValueError(f"Unsupported checkpoint stage: {stage}")
+
+        if processed_doc_ids:
+            affected_topics = self._collect_affected_topics(run_id, doc_ids=processed_doc_ids)
+            if affected_topics:
+                for slug in affected_topics:
+                    self._seed_checkpoint(
+                        run_id,
+                        "compile",
+                        "compile_topic",
+                        slug,
+                        status="pending",
+                        detail={"title": f"专题 {slug}", "topic_slug": slug},
+                    )
+                self._sync_run_counters(run_id, force_emit=True)
+                for slug in affected_topics:
+                    await self._execute_compile_topic_cp(run_id, slug)
+                self.coord.rebuild_index_md()
 
         # Refresh overall run status if it was in a terminal-with-errors state
         current_run = self._get_run_row(run_id)
@@ -1877,8 +1949,10 @@ class PipelineOrchestrator:
         crawl_finished_empty = (
             c_total == 0
             and bool(cfg.get("media_started"))
-            and bool(crawl_list_cps)
-            and all(c["status"] in {"done", "skipped"} for c in crawl_list_cps)
+            and (
+                (bool(crawl_list_cps) and all(c["status"] in {"done", "skipped"} for c in crawl_list_cps))
+                or (not crawl_list_cps and run_row["status"] in {"completed", "completed_with_errors"})
+            )
         )
         crawl_pct = round(c_done * 100.0 / c_total, 1) if c_total > 0 else (100.0 if crawl_finished_empty else 0.0)
 
@@ -1942,7 +2016,7 @@ class PipelineOrchestrator:
                 "stage": "crawl",
                 "label": "媒体抓取",
                 "mode": "serial",
-                "status": _stage_status(crawl_item_cps or crawl_list_cps, fallback_done=crawl_finished_empty),
+                "status": _stage_status(crawl_item_cps + crawl_list_cps, fallback_done=crawl_finished_empty),
                 "done": c_done,
                 "total": c_total,
                 "failed": c_failed,

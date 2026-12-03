@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import importlib.util
 import inspect
 import json
 import os
@@ -19,6 +20,9 @@ _MAX_SESSION_BYTES = 4 * 1024 * 1024
 
 
 def _default_agent_reach_repo() -> Path:
+    override = os.environ.get("DORAKU_AGENT_REACH_REPO", "").strip()
+    if override:
+        return Path(override).expanduser()
     return Path(__file__).resolve().parents[3] / "3rd" / "refs" / "Agent-Reach"
 
 
@@ -68,17 +72,23 @@ class AgentReachLoginService:
             os.chmod(home, 0o700)
         return home
 
+    def _has_agent_reach_module(self) -> bool:
+        if self.agent_reach_repo.exists():
+            return True
+        return importlib.util.find_spec("agent_reach") is not None
+
     def _subprocess_env(self) -> dict[str, str]:
         home = self._ensure_home_dir()
         env = dict(os.environ)
         env["HOME"] = str(home)
-        repo = str(self.agent_reach_repo)
-        existing_pp = env.get("PYTHONPATH", "")
-        env["PYTHONPATH"] = f"{repo}{os.pathsep}{existing_pp}" if existing_pp else repo
+        if self.agent_reach_repo.exists():
+            repo = str(self.agent_reach_repo)
+            existing_pp = env.get("PYTHONPATH", "")
+            env["PYTHONPATH"] = f"{repo}{os.pathsep}{existing_pp}" if existing_pp else repo
         return env
 
     def _default_chrome_binary(self) -> str | None:
-        if not self.agent_reach_repo.exists():
+        if not self._has_agent_reach_module():
             return None
         code = (
             "import json; "
@@ -106,8 +116,10 @@ class AgentReachLoginService:
         return str(chrome) if isinstance(chrome, str) and chrome.strip() else None
 
     def _default_browser_start(self, url: str) -> None:
-        if not self.agent_reach_repo.exists():
-            raise RuntimeError(f"Agent-Reach repo missing at {self.agent_reach_repo}")
+        if not self._has_agent_reach_module():
+            raise RuntimeError(
+                f"Agent-Reach unavailable (repo missing at {self.agent_reach_repo} and agent_reach package not found)"
+            )
         code = (
             "import sys; "
             "from agent_reach.runtime.browser import start; "
@@ -127,7 +139,7 @@ class AgentReachLoginService:
             raise RuntimeError(f"Agent-Reach browser.start failed: {snippet}")
 
     def _default_cdp_get_cookies(self) -> list[dict[str, Any]] | None:
-        if not self.agent_reach_repo.exists():
+        if not self._has_agent_reach_module():
             return None
         code = (
             "import json; "

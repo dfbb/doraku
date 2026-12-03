@@ -73,9 +73,13 @@ class DaemonScheduler:
 
     def seed_default_schedules(self) -> None:
         with self.db.connect() as conn:
-            existing = {r["name"] for r in conn.execute("SELECT name FROM schedules").fetchall()}
+            existing = {
+                str(r["name"]): r["next_run_at"]
+                for r in conn.execute("SELECT name, next_run_at FROM schedules").fetchall()
+            }
         for name in ("daily_rss", "daily_bookmarks", "daily_search", "daily_digest"):
-            if name not in existing:
+            next_val = existing.get(name)
+            if name not in existing or not str(next_val or "").strip():
                 self.seed_schedule(name)
 
     def list_due_prediction_ids(self, as_of: date | None = None) -> list[str]:

@@ -92,13 +92,13 @@ async def resume_pipeline_endpoint(
     target_run_id = body.run_id
     with c.db.connect() as conn:
         if target_run_id is not None:
-            row = conn.execute("SELECT id FROM pipeline_runs WHERE id = ?", (target_run_id,)).fetchone()
+            row = conn.execute("SELECT id, status FROM pipeline_runs WHERE id = ?", (target_run_id,)).fetchone()
             if row is None:
                 raise HTTPException(status_code=404, detail=f"Unknown pipeline run: {target_run_id}")
         else:
             row = conn.execute(
                 """
-                SELECT id FROM pipeline_runs
+                SELECT id, status FROM pipeline_runs
                 WHERE status IN ('running', 'completed_with_errors', 'failed', 'paused', 'awaiting_media')
                 ORDER BY CASE WHEN status = 'running' THEN 0 ELSE 1 END, created_at DESC, rowid DESC
                 LIMIT 1
@@ -107,6 +107,13 @@ async def resume_pipeline_endpoint(
             if row is None:
                 return {"run_id": None, "status": "idle", "retry_failed": body.retry_failed}
             target_run_id = str(row["id"])
+
+    if str(row["status"]) == "completed":
+        return {
+            "run_id": target_run_id,
+            "status": "completed",
+            "retry_failed": body.retry_failed,
+        }
 
     async def _run_resume() -> None:
         try:
@@ -121,9 +128,10 @@ async def resume_pipeline_endpoint(
     task.add_done_callback(_RESUME_TASKS.discard)
     await asyncio.sleep(0)
 
+    actual_status = c.pipeline.get_status(target_run_id)["status"]
     return {
         "run_id": target_run_id,
-        "status": "running",
+        "status": actual_status,
         "retry_failed": body.retry_failed,
     }
 

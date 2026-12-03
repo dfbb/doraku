@@ -322,3 +322,65 @@ def test_default_chrome_binary_subproc_precheck_is_fast_and_offline(
     ready = svc.check_browser_ready()
     assert ready["display_available"] is True
     assert ready["status"] in {"ready", "setup_required"}
+
+
+def test_agent_reach_repo_override_and_find_spec_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import importlib.util
+
+    # 1. DORAKU_AGENT_REACH_REPO env var override is honored and prepended to PYTHONPATH when it exists
+    custom_repo = tmp_path / "custom-ar-repo"
+    pkg_dir = custom_repo / "agent_reach" / "runtime"
+    pkg_dir.mkdir(parents=True)
+    (custom_repo / "agent_reach" / "__init__.py").write_text("", encoding="utf-8")
+    (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
+    (pkg_dir / "browser.py").write_text(
+        "def chrome_binary():\n    return '/opt/custom/chromium'\n"
+        "def start(url):\n    pass\n",
+        encoding="utf-8",
+    )
+    (pkg_dir / "cdp.py").write_text(
+        "def call(method):\n    return {'cookies': [{'name': 'k', 'value': 'v', 'domain': '.x.com'}]}\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("DISPLAY", ":0")
+    monkeypatch.setenv("DORAKU_AGENT_REACH_REPO", str(custom_repo))
+    svc_override = AgentReachLoginService(
+        tmp_path / "ar-home-1",
+        CookieStore(tmp_path / "state-1"),
+        StructuredLogger(tmp_path / "logs-1", mirror_stdout=False),
+    )
+    assert svc_override.agent_reach_repo == custom_repo
+    env_override = svc_override._subprocess_env()
+    assert env_override["PYTHONPATH"].split(os.pathsep)[0] == str(custom_repo)
+    assert svc_override._default_chrome_binary() == "/opt/custom/chromium"
+    assert svc_override._default_cdp_get_cookies() == [{"name": "k", "value": "v", "domain": ".x.com"}]
+
+    # 2. Missing repo on disk falls back cleanly to find_spec('agent_reach') without prepending missing dir
+    missing_repo = tmp_path / "nonexistent-ar-repo"
+    monkeypatch.setenv("PYTHONPATH", str(custom_repo))
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda name: object() if name == "agent_reach" else None,
+    )
+    svc_fallback = AgentReachLoginService(
+        tmp_path / "ar-home-2",
+        CookieStore(tmp_path / "state-2"),
+        StructuredLogger(tmp_path / "logs-2", mirror_stdout=False),
+        agent_reach_repo=missing_repo,
+    )
+    env_fallback = svc_fallback._subprocess_env()
+    assert str(missing_repo) not in env_fallback.get("PYTHONPATH", "")
+    assert svc_fallback._default_chrome_binary() == "/opt/custom/chromium"
+    assert svc_fallback._default_cdp_get_cookies() == [{"name": "k", "value": "v", "domain": ".x.com"}]
+
+    # 3. When both repo is missing AND find_spec returns None, report unavailable cleanly
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: None)
+    assert svc_fallback._default_chrome_binary() is None
+    assert svc_fallback._default_cdp_get_cookies() is None
+    with pytest.raises(RuntimeError, match="Agent-Reach"):
+        svc_fallback._default_browser_start("https://x.com/i/flow/login")
