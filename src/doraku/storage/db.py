@@ -441,6 +441,31 @@ CREATE TABLE IF NOT EXISTS llm_usage (
 );
 CREATE INDEX IF NOT EXISTS idx_llm_usage_run ON llm_usage(run_id, id DESC);
 CREATE INDEX IF NOT EXISTS idx_llm_usage_created ON llm_usage(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS focus_items (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    bucket TEXT NOT NULL DEFAULT 'current_focus',
+    detail TEXT NOT NULL DEFAULT '',
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    content_hash TEXT NOT NULL DEFAULT '',
+    last_classified_hash TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS document_focus_tags (
+    doc_id TEXT NOT NULL,
+    focus_id TEXT NOT NULL,
+    focus_title TEXT NOT NULL,
+    confidence REAL NOT NULL DEFAULT 1.0,
+    reason TEXT NOT NULL DEFAULT '',
+    classified_at TEXT NOT NULL,
+    PRIMARY KEY (doc_id, focus_id),
+    FOREIGN KEY (doc_id) REFERENCES documents(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_doc_focus_tags_focus ON document_focus_tags(focus_id);
+CREATE INDEX IF NOT EXISTS idx_doc_focus_tags_doc ON document_focus_tags(doc_id);
 """
 
 

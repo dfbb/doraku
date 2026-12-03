@@ -28,7 +28,11 @@ def _run_reinit_if_requested(cfg: DorakuConfig, *, reinit: bool) -> bool:
     if not reinit:
         return True
     try:
-        reinit_workspace(cfg)
+        res = reinit_workspace(cfg)
+        print(
+            f"Reinitialized blank wiki version (old wiki tagged as {res.get('reinit_tag')}, "
+            f"new commit {res.get('new_commit', '')[:8]})."
+        )
         return True
     except RuntimeError as exc:
         print(f"Error: {exc}", file=sys.stderr)

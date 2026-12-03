@@ -8,7 +8,7 @@ from typing import Any
 
 from doraku.agent.pi_rpc import PiSandboxPolicy
 from doraku.observability.logger import StructuredLogger
-from doraku.storage.coordinator import StorageCoordinator
+from doraku.storage.coordinator import StorageCoordinator, format_vault_filename
 from doraku.storage.db import Database
 from doraku.storage.markdown import new_id
 
@@ -143,8 +143,13 @@ class ChatService:
             if ref_type == "viewpoint":
                 if not _SAFE_REF_ID_RE.match(ref_id):
                     continue
+                rel_candidate = f"wiki/me/viewpoints/{ref_id}.md"
+                with self.db.connect() as conn:
+                    vp_row = conn.execute("SELECT rel_path FROM viewpoints WHERE id = ?", (ref_id,)).fetchone()
+                    if vp_row is not None and str(vp_row["rel_path"] or "").strip():
+                        rel_candidate = str(vp_row["rel_path"])
                 try:
-                    _, p = self.coord._resolve_in_vault(f"wiki/me/viewpoints/{ref_id}.md")
+                    _, p = self.coord._resolve_in_vault(rel_candidate)
                 except ValueError:
                     continue
                 if vp_root in p.parents and p.exists():
@@ -259,8 +264,13 @@ class ChatService:
             raise ValueError("Selection text cannot be empty")
         prop_id = new_id("prop_")
         now = _utc_now_iso()
-        rel_path = f"wiki/proposals/{prop_id}.md"
         title = f"摘选观点提案：{cleaned[:28]}"
+        fname = format_vault_filename("proposal", title, timestamp=now, timezone_name=self.coord.timezone_name)
+        rel_path = f"wiki/proposals/{fname}"
+        seq = 2
+        while (self.coord.vault_dir / rel_path).exists():
+            rel_path = f"wiki/proposals/{fname[:-3]}_{seq}.md"
+            seq += 1
         evidence_refs: list[str] = []
         if source_work_or_doc_id.startswith("doc_"):
             evidence_refs.append(f"{source_work_or_doc_id}@v1#p01")

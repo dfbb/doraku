@@ -150,7 +150,10 @@ async def test_cold_start_excludes_interviewer_blocks_and_cites_self_quotes(tmp_
     assert meth.frontmatter["status"] == "draft"
     assert wv.frontmatter["status"] == "draft"
     assert foc.frontmatter["status"] == "active_draft"
-    assert f"[[{res.doc_id}@v1#p02]]" in meth.body
+    assert len(meth.frontmatter.get("items") or []) >= 1
+    assert "[[" not in meth.body
+    assert "[[" not in wv.body
+    assert "从终局倒推决策" in meth.body
 
     confirmed = confirm_cold_start_drafts(coord)
     assert parse_markdown_file(confirmed["methodology"]).frontmatter["status"] == "confirmed"

@@ -14,6 +14,12 @@ from pydantic import BaseModel, Field
 from doraku.llm.router import LLMRouter
 from doraku.storage.coordinator import StorageCoordinator
 from doraku.storage.markdown import parse_markdown_file
+from doraku.storage.profile_cards import (
+    ProfileCard,
+    parse_profile_cards_from_markdown,
+    save_profile_cards,
+    strip_citations,
+)
 
 _PROMPTS_DIR = Path(__file__).resolve().parent / "prompts"
 _STAGE_B_CONTEXT_BUDGET = 12000
@@ -25,9 +31,16 @@ class SelfMapExtract(BaseModel):
     focus_topics: list[str] = Field(default_factory=list)
 
 
+class ProfileCardOutput(BaseModel):
+    title: str
+    detail: str = ""
+
+
 class PersonalCoreOutput(BaseModel):
-    methodology_md: str
-    worldview_md: str
+    methodology_items: list[ProfileCardOutput] = Field(default_factory=list)
+    worldview_items: list[ProfileCardOutput] = Field(default_factory=list)
+    methodology_md: str = ""
+    worldview_md: str = ""
 
 
 class CurrentFocusOutput(BaseModel):
@@ -38,8 +51,10 @@ class CurrentFocusOutput(BaseModel):
 
 
 class ColdStartSynthesisOutput(BaseModel):
-    methodology_md: str
-    worldview_md: str
+    methodology_items: list[ProfileCardOutput] = Field(default_factory=list)
+    worldview_items: list[ProfileCardOutput] = Field(default_factory=list)
+    methodology_md: str = ""
+    worldview_md: str = ""
     focus_long_term: list[str] = Field(default_factory=list)
     focus_current: list[str] = Field(default_factory=list)
     focus_occasional: list[str] = Field(default_factory=list)
@@ -234,7 +249,7 @@ async def _map_self_blocks(
     total_steps_offset: int = 0,
 ) -> tuple[list[str], list[str], list[str]]:
     formatted_lines = [
-        f"[[{r['doc_id']}@v{r['version']}#{r['block_id']}]] ({r['title']}): {r['snippet']}"
+        f"[来源：{r['title']}] {r['snippet']}"
         for r in rows
     ]
     chunks = _chunk_lines(formatted_lines, max_chars=6000)
@@ -271,39 +286,55 @@ async def _map_self_blocks(
     return all_methods, all_worldview, all_topics
 
 
+def _to_profile_cards(
+    kind: str,
+    items: list[ProfileCardOutput],
+    fallback_md: str,
+) -> list[ProfileCard]:
+    cards: list[ProfileCard] = []
+    for idx, item in enumerate(items):
+        clean_title = strip_citations(item.title)
+        clean_detail = strip_citations(item.detail)
+        if not clean_title:
+            continue
+        prefix = "meth" if kind == "methodology" else "wv"
+        cards.append(ProfileCard(id=f"{prefix}_gen_{idx + 1}", title=clean_title, detail=clean_detail))
+    if not cards and fallback_md.strip():
+        cards = parse_profile_cards_from_markdown(kind, {}, strip_citations(fallback_md))
+    return cards
+
+
 def _save_core_drafts(
     coord: StorageCoordinator,
-    methodology_md: str,
-    worldview_md: str,
-    now_iso: str,
+    *,
+    methodology_items: list[ProfileCardOutput] | None = None,
+    worldview_items: list[ProfileCardOutput] | None = None,
+    methodology_md: str = "",
+    worldview_md: str = "",
+    now_iso: str = "",
 ) -> dict[str, Path]:
-    safe_methodology_md, _ = coord.sanitize_citations(methodology_md)
-    safe_worldview_md, _ = coord.sanitize_citations(worldview_md)
-    meth_path = coord.save_wiki_page(
-        "wiki/me/methodology.md",
-        {
-            "id": "me_methodology",
-            "title": "我的方法论",
-            "status": "draft",
-            "generated_at": now_iso,
-        },
-        safe_methodology_md,
-        validate_refs=True,
+    meth_cards = _to_profile_cards("methodology", methodology_items or [], methodology_md)
+    wv_cards = _to_profile_cards("worldview", worldview_items or [], worldview_md)
+    save_profile_cards(
+        coord,
+        "methodology",
+        meth_cards,
+        status="draft",
+        extra_frontmatter={"generated_at": now_iso or datetime.now(timezone.utc).isoformat()},
         log_event=("cold_start_draft", "我的方法论"),
     )
-    wv_path = coord.save_wiki_page(
-        "wiki/me/worldview.md",
-        {
-            "id": "me_worldview",
-            "title": "我的世界观",
-            "status": "draft",
-            "generated_at": now_iso,
-        },
-        safe_worldview_md,
-        validate_refs=True,
+    save_profile_cards(
+        coord,
+        "worldview",
+        wv_cards,
+        status="draft",
+        extra_frontmatter={"generated_at": now_iso or datetime.now(timezone.utc).isoformat()},
         log_event=("cold_start_draft", "我的世界观"),
     )
-    return {"methodology": meth_path, "worldview": wv_path}
+    return {
+        "methodology": coord.vault_dir / "wiki/me/methodology.md",
+        "worldview": coord.vault_dir / "wiki/me/worldview.md",
+    }
 
 
 def _save_focus_draft(
@@ -313,27 +344,34 @@ def _save_focus_draft(
     *,
     generated_from: dict[str, Any] | None = None,
 ) -> Path:
-    fm: dict[str, Any] = {
-        "id": "me_focus",
-        "title": "我目前关注的问题",
-        "status": "active_draft",
-        "generated_at": now_iso,
-        "buckets": {
-            "long_term": out.focus_long_term,
-            "current_focus": out.focus_current,
-            "occasional": out.focus_occasional,
-            "paused": out.focus_paused,
-        },
-    }
+    cards: list[ProfileCard] = []
+    bucket_pairs = (
+        ("long_term", out.focus_long_term),
+        ("current_focus", out.focus_current),
+        ("occasional", out.focus_occasional),
+        ("paused", out.focus_paused),
+    )
+    seq = 1
+    for bucket, entries in bucket_pairs:
+        for raw in entries:
+            clean = strip_citations(str(raw))
+            if not clean:
+                continue
+            cards.append(ProfileCard(id=f"foc_gen_{seq}", title=clean, bucket=bucket))
+            seq += 1
+
+    extra: dict[str, Any] = {"generated_at": now_iso}
     if generated_from is not None:
-        fm["generated_from"] = generated_from
-    return coord.save_wiki_page(
-        "wiki/me/focus.md",
-        fm,
-        _format_focus_markdown(out),
-        validate_refs=False,
+        extra["generated_from"] = generated_from
+    save_profile_cards(
+        coord,
+        "focus",
+        cards,
+        status="active_draft",
+        extra_frontmatter=extra,
         log_event=("cold_start_draft", "我目前关注的问题"),
     )
+    return coord.vault_dir / "wiki/me/focus.md"
 
 
 async def synthesize_personal_core_drafts(
@@ -383,7 +421,14 @@ async def synthesize_personal_core_drafts(
         max_tokens=32768,
     )
     now_iso = datetime.now(timezone.utc).isoformat()
-    drafts = _save_core_drafts(coord, reduced.methodology_md, reduced.worldview_md, now_iso)
+    drafts = _save_core_drafts(
+        coord,
+        methodology_items=reduced.methodology_items,
+        worldview_items=reduced.worldview_items,
+        methodology_md=reduced.methodology_md,
+        worldview_md=reduced.worldview_md,
+        now_iso=now_iso,
+    )
     coord.rebuild_index_md()
     if on_progress is not None:
         on_progress(last_total_steps, last_total_steps, "方法论与世界观草案已生成")
@@ -594,7 +639,14 @@ async def run_cold_start_synthesis(
         max_tokens=32768,
     )
     now_iso = datetime.now(timezone.utc).isoformat()
-    drafts = _save_core_drafts(coord, reduced.methodology_md, reduced.worldview_md, now_iso)
+    drafts = _save_core_drafts(
+        coord,
+        methodology_items=reduced.methodology_items,
+        worldview_items=reduced.worldview_items,
+        methodology_md=reduced.methodology_md,
+        worldview_md=reduced.worldview_md,
+        now_iso=now_iso,
+    )
     drafts["focus"] = _save_focus_draft(coord, reduced, now_iso)
     coord.rebuild_index_md()
     return drafts
@@ -609,8 +661,8 @@ def confirm_cold_start_drafts(
 ) -> dict[str, Path]:
     now_iso = datetime.now(timezone.utc).isoformat()
     targets: list[tuple[str, str, str | None, bool]] = [
-        ("methodology", "wiki/me/methodology.md", methodology_body, True),
-        ("worldview", "wiki/me/worldview.md", worldview_body, True),
+        ("methodology", "wiki/me/methodology.md", methodology_body, False),
+        ("worldview", "wiki/me/worldview.md", worldview_body, False),
         ("focus", "wiki/me/focus.md", focus_body, False),
     ]
     out: dict[str, Path] = {}

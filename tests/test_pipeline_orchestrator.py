@@ -27,6 +27,7 @@ from doraku.ingest.plugins.base import (
 )
 from doraku.ingest.plugins.rss import RssSourcePlugin, import_opml
 from doraku.llm.cold_start import CurrentFocusOutput, PersonalCoreOutput, SelfMapExtract
+from doraku.llm.focus_classifier import DocFocusMatch, FocusBatchClassifyOutput
 from doraku.llm.proposals import ProposalCheckOutput
 from doraku.llm.rating import RatingOutput
 from doraku.llm.recommend import RecommendItemSignal, RecommendRankOutput
@@ -36,6 +37,7 @@ from doraku.plugins.registry import PluginRegistry
 from doraku.storage.coordinator import StorageCoordinator
 from doraku.storage.db import Database
 from doraku.storage.markdown import parse_markdown_file
+from doraku.storage.profile_cards import ProfileCard, save_profile_cards
 
 
 def _make_env(tmp_path: Path) -> tuple[DorakuConfig, Database, StorageCoordinator, StructuredLogger, JobEventBus, PluginRegistry, RssSourcePlugin]:
@@ -238,7 +240,7 @@ async def test_pipeline_serial_crawl_parallel_compile_and_two_stage_drafts(tmp_p
                     focus_occasional=["开源推理"],
                     focus_paused=[],
                 )
-            if schema in (RatingOutput, DocumentExtractOutput, TopicCompileOutput):
+            if schema in (RatingOutput, FocusBatchClassifyOutput, DocumentExtractOutput, TopicCompileOutput):
                 if llm_stats["compile_first_started_at"] is None:
                     llm_stats["compile_first_started_at"] = time.monotonic()
                 llm_stats["compile_in_flight"] += 1
@@ -256,6 +258,16 @@ async def test_pipeline_serial_crawl_parallel_compile_and_two_stage_drafts(tmp_p
                             if r["title"] in prompt:
                                 llm_stats["rated_doc_ids"].append(r["id"])
                         return RatingOutput(score=4, reason="高质量实践")
+                    if schema is FocusBatchClassifyOutput:
+                        with db.connect() as conn:
+                            focus_ids = [str(r["id"]) for r in conn.execute("SELECT id FROM focus_items").fetchall()]
+                            doc_ids_all = [str(r["id"]) for r in conn.execute("SELECT id FROM documents WHERE is_self = 0").fetchall()]
+                        matches = []
+                        for did in doc_ids_all:
+                            if did in prompt:
+                                llm_stats["extracted_doc_ids"].append(did)
+                                matches.append(DocFocusMatch(doc_id=did, focus_ids=focus_ids[:1], reason="相关"))
+                        return FocusBatchClassifyOutput(matches=matches)
                     if schema is DocumentExtractOutput:
                         import re
                         m = re.search(r"\[\[([A-Za-z0-9_]+)@v\d+#([^\]]+)\]\]", prompt)
@@ -321,11 +333,13 @@ async def test_pipeline_serial_crawl_parallel_compile_and_two_stage_drafts(tmp_p
         cursors = {r["source_id"]: r["cursor_value"] for r in conn.execute("SELECT source_id, cursor_value FROM source_cursors").fetchall()}
         self_ids = {r["id"] for r in conn.execute("SELECT id FROM documents WHERE is_self = 1").fetchall()}
         rated_self = conn.execute("SELECT COUNT(*) FROM ratings r JOIN documents d ON d.id=r.doc_id WHERE d.is_self = 1").fetchone()[0]
-        snap_self = conn.execute("SELECT COUNT(*) FROM extraction_snapshots e JOIN documents d ON d.id=e.doc_id WHERE d.is_self = 1").fetchone()[0]
+        tagged_self = conn.execute("SELECT COUNT(*) FROM document_focus_tags t JOIN documents d ON d.id=t.doc_id WHERE d.is_self = 1").fetchone()[0]
+        tagged_ext = conn.execute("SELECT COUNT(*) FROM document_focus_tags t JOIN documents d ON d.id=t.doc_id WHERE d.is_self = 0").fetchone()[0]
     assert cursors.get("zhihu") == "zh_c3"
     assert cursors.get("weibo") == "wb_c3"
     assert len(self_ids) == 2
-    assert rated_self == 0 and snap_self == 0
+    assert rated_self == 0 and tagged_self == 0
+    assert tagged_ext >= 6
     assert not (self_ids & set(llm_stats["extracted_doc_ids"]))
 
     assert st2["crawl"]["done"] == 6
@@ -335,8 +349,7 @@ async def test_pipeline_serial_crawl_parallel_compile_and_two_stage_drafts(tmp_p
     assert st2["compile"]["total"] > 0
     assert st2["compile"]["done"] == st2["compile"]["total"]
     assert st2["compile"]["rated_done"] == 6
-    assert st2["compile"]["extracted_done"] == 6
-    assert st2["compile"]["topics_done"] >= 1
+    assert st2["compile"]["classified_done"] == 6
     assert st2["crawl"]["by_source"]["zhihu"]["done"] == 3
     assert st2["crawl"]["by_source"]["weibo"]["done"] == 3
 
@@ -387,6 +400,8 @@ async def test_pipeline_stage_b_waits_for_slow_stage_a_barrier(tmp_path: Path):
             if schema is CurrentFocusOutput:
                 events_ts["stage_b_start"] = time.monotonic()
                 return CurrentFocusOutput(focus_current=["快抓话题"])
+            if schema is FocusBatchClassifyOutput:
+                return FocusBatchClassifyOutput(matches=[])
             if schema is RatingOutput:
                 return RatingOutput(score=4, reason="ok")
             if schema is DocumentExtractOutput:
@@ -515,6 +530,8 @@ async def test_pipeline_auto_resume_after_crash_skips_completed_checkpoints(tmp_
                 return TopicCompileOutput(title="AI", body_md=f"# AI\n\n- {cite}\n")
             if schema is CurrentFocusOutput:
                 return CurrentFocusOutput(focus_current=["AI"])
+            if schema is FocusBatchClassifyOutput:
+                return FocusBatchClassifyOutput(matches=[])
             if schema is RecommendRankOutput:
                 return RecommendRankOutput(items=[])
             return ProposalCheckOutput(material_change=False)
@@ -641,6 +658,8 @@ async def test_crawl_lock_prevents_concurrent_job_runner_and_pipeline_crawl(tmp_
                 return TopicCompileOutput(title="AI", body_md=f"# AI\n\n- {cite}\n")
             if schema is CurrentFocusOutput:
                 return CurrentFocusOutput(focus_current=["AI"])
+            if schema is FocusBatchClassifyOutput:
+                return FocusBatchClassifyOutput(matches=[])
             if schema is RecommendRankOutput:
                 return RecommendRankOutput(items=[])
             return ProposalCheckOutput(material_change=False)
@@ -736,6 +755,8 @@ async def test_pipeline_failure_isolation_redacts_errors_and_retries_single_chec
                 return TopicCompileOutput(title="AI", body_md=f"# AI\n\n- {cite}\n")
             if schema is CurrentFocusOutput:
                 return CurrentFocusOutput(focus_current=["AI"])
+            if schema is FocusBatchClassifyOutput:
+                return FocusBatchClassifyOutput(matches=[])
             if schema is RecommendRankOutput:
                 return RecommendRankOutput(items=[])
             return ProposalCheckOutput(material_change=False)
@@ -828,6 +849,8 @@ async def test_lifespan_auto_resumes_pipeline_and_sync_source_rss_is_headline_on
                 return TopicCompileOutput(title="AI", body_md=f"# AI\n\n- {cite}\n")
             if schema is CurrentFocusOutput:
                 return CurrentFocusOutput(focus_current=["AI"])
+            if schema is FocusBatchClassifyOutput:
+                return FocusBatchClassifyOutput(matches=[])
             if schema is RecommendRankOutput:
                 return RecommendRankOutput(items=[])
             return ProposalCheckOutput(material_change=False)
@@ -908,6 +931,8 @@ async def test_start_media_pipeline_after_failed_stage_a_restart_does_not_deadlo
                 return TopicCompileOutput(title="AI", body_md=f"# AI\n\n- {cite}\n")
             if schema is CurrentFocusOutput:
                 return CurrentFocusOutput(focus_current=["AI"])
+            if schema is FocusBatchClassifyOutput:
+                return FocusBatchClassifyOutput(matches=[])
             if schema is RecommendRankOutput:
                 return RecommendRankOutput(items=[])
             return ProposalCheckOutput(material_change=False)
@@ -969,6 +994,8 @@ async def test_start_media_pipeline_restarts_stale_db_run_and_rejects_mismatched
                 return TopicCompileOutput(title="AI", body_md=f"# AI\n\n- {cite}\n")
             if schema is CurrentFocusOutput:
                 return CurrentFocusOutput(focus_current=["AI"])
+            if schema is FocusBatchClassifyOutput:
+                return FocusBatchClassifyOutput(matches=[])
             if schema is RecommendRankOutput:
                 return RecommendRankOutput(items=[])
             return ProposalCheckOutput(material_change=False)
@@ -1026,6 +1053,8 @@ async def test_resume_unfinished_runs_reuses_live_personal_stage_a_event(tmp_pat
                 return CurrentFocusOutput(focus_current=["AI"])
             if schema is RatingOutput:
                 return RatingOutput(score=4, reason="ok")
+            if schema is FocusBatchClassifyOutput:
+                return FocusBatchClassifyOutput(matches=[])
             if schema is DocumentExtractOutput:
                 import re
                 m = re.search(r"\[\[([A-Za-z0-9_]+)@v\d+#([^\]]+)\]\]", prompt)
@@ -1109,6 +1138,8 @@ async def test_collect_affected_topics_does_not_recompile_when_explicitly_empty(
                 raise AssertionError("TopicCompileOutput must NOT be invoked when affected_topics is []")
             if schema is CurrentFocusOutput:
                 return CurrentFocusOutput(focus_current=["AI"])
+            if schema is FocusBatchClassifyOutput:
+                return FocusBatchClassifyOutput(matches=[])
             if schema is RecommendRankOutput:
                 return RecommendRankOutput(items=[])
             return ProposalCheckOutput(material_change=False)
@@ -1149,6 +1180,8 @@ async def test_crawl_bookmark_source_redacts_secrets_in_sources_last_error(tmp_p
         async def complete_json(self, prompt: str, schema: Any, **kwargs: Any) -> Any:
             if schema is CurrentFocusOutput:
                 return CurrentFocusOutput(focus_current=["AI"])
+            if schema is FocusBatchClassifyOutput:
+                return FocusBatchClassifyOutput(matches=[])
             if schema is RecommendRankOutput:
                 return RecommendRankOutput(items=[])
             return ProposalCheckOutput(material_change=False)
@@ -1278,35 +1311,41 @@ async def test_retry_checkpoint_compiles_affected_topics_and_rebuilds_index(tmp_
         async def complete_json(self, prompt: str, schema: Any, **kwargs: Any) -> Any:
             if schema is RatingOutput:
                 return RatingOutput(score=5, reason="very good")
-            if schema is DocumentExtractOutput:
-                import re
-                m = re.search(r"\[\[([A-Za-z0-9_]+)@v\d+#([^\]]+)\]\]", prompt)
-                cite = f"[[{m.group(1)}@v1#{m.group(2)}]]" if m else ""
-                return DocumentExtractOutput(topics=["agent-retry"], key_facts=[f"Retry Fact {cite}"], summary="s")
-            if schema is TopicCompileOutput:
-                import re
-                m = re.search(r"\[\[([A-Za-z0-9_]+@v\d+#[^\]]+)\]\]", prompt)
-                cite = f"[[{m.group(1)}]]" if m else ""
-                return TopicCompileOutput(title="Agent Retry", body_md=f"# Agent Retry\n\n- {cite}\n")
+            if schema is FocusBatchClassifyOutput:
+                with db.connect() as conn:
+                    focus_ids = [str(r["id"]) for r in conn.execute("SELECT id FROM focus_items").fetchall()]
+                    docs = [str(r["id"]) for r in conn.execute("SELECT id FROM documents WHERE is_self = 0").fetchall()]
+                matches = [
+                    DocFocusMatch(doc_id=did, focus_ids=focus_ids[:1], reason="retry match")
+                    for did in docs
+                    if did in prompt
+                ]
+                return FocusBatchClassifyOutput(matches=matches)
             if schema is CurrentFocusOutput:
                 return CurrentFocusOutput(focus_current=["Agent Retry"])
             if schema is RecommendRankOutput:
                 return RecommendRankOutput(items=[])
             return ProposalCheckOutput(material_change=False)
 
+    save_profile_cards(
+        coord,
+        "focus",
+        [ProfileCard(id="foc_retry", title="Agent Retry", bucket="current_focus")],
+    )
     orch = PipelineOrchestrator(db, coord, logger, bus, registry, rss_plugin, _TopicRouter(), crawl_lock=asyncio.Lock())
     run_id = orch.start_media_pipeline(sources=["zhihu"])
     st_fail = await orch.wait_for_run(run_id)
     assert st_fail["status"] == "completed_with_errors"
-    topic_file = coord.vault_dir / "wiki" / "topics" / "agent-retry.md"
-    assert not topic_file.exists()
+    with db.connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM document_focus_tags").fetchone()[0] == 0
 
     should_fail["zh:retry1"] = False
     retried = await orch.retry_checkpoint(run_id, "crawl_item", "zhihu:zh:retry1")
     assert retried["checkpoint"]["status"] == "done"
     assert retried["run"]["status"] == "completed"
-    assert topic_file.exists()
-    assert "agent-retry" in (coord.vault_dir / "wiki" / "index.md").read_text(encoding="utf-8")
+    with db.connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM document_focus_tags").fetchone()[0] == 1
+    assert "Agent Retry" in (coord.vault_dir / "wiki" / "index.md").read_text(encoding="utf-8")
 
 
 @pytest.mark.asyncio

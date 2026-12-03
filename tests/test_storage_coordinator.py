@@ -7,6 +7,7 @@ import pytest
 from doraku.storage.coordinator import (
     CitationValidationError,
     StorageCoordinator,
+    VAULT_FILENAME_RE,
     VaultLockError,
 )
 from doraku.storage.db import Database
@@ -139,7 +140,8 @@ def test_direct_save_wiki_me_backups_history_and_raw_reconcile_keeps_manual_scor
         encoding="utf-8",
     )
     changed = coord.reconcile_external_edits()
-    assert any(path.endswith("doc_raw1-note.md") for path in changed)
+    assert VAULT_FILENAME_RE.match(raw_p.name)
+    assert any(path.endswith(raw_p.name) for path in changed)
     with db.connect() as conn:
         rating_row = conn.execute(
             "SELECT manual_score, display_score FROM ratings WHERE doc_id = ?",

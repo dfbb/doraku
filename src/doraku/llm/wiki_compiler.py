@@ -8,7 +8,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from doraku.storage.coordinator import StorageCoordinator
+from doraku.storage.coordinator import StorageCoordinator, format_vault_filename
 from doraku.storage.markdown import parse_markdown_file
 
 _TOPIC_SLUG_RE = re.compile(r"[^a-zA-Z0-9\u4e00-\u9fff_\-]+")
@@ -74,8 +74,17 @@ async def extract_single_document(
         compiled_topics = set(data.get("compiled_topics") or [])
         norm_topics = [_safe_topic_slug(str(t)) for t in (data.get("topics") or [])]
         affected_topics: list[str] = []
+        with coord.db.connect() as conn:
+            existing_topic_pages = {
+                str(r["page_id"]): str(r["rel_path"])
+                for r in conn.execute("SELECT page_id, rel_path FROM wiki_pages WHERE page_type = 'topic'").fetchall()
+            }
         for slug in norm_topics:
-            if slug not in compiled_topics or not (coord.vault_dir / "wiki" / "topics" / f"{slug}.md").exists():
+            db_rel = existing_topic_pages.get(f"topic_{slug}")
+            exists_on_disk = (coord.vault_dir / "wiki" / "topics" / f"{slug}.md").exists() or (
+                bool(db_rel) and (coord.vault_dir / db_rel).exists()
+            )
+            if slug not in compiled_topics or not exists_on_disk:
                 if slug not in affected_topics:
                     affected_topics.append(slug)
         return {
@@ -167,6 +176,15 @@ async def compile_single_topic(
 
     existing_rel = f"wiki/topics/{norm_slug}.md"
     existing_abs = coord.vault_dir / existing_rel
+    if not existing_abs.exists():
+        with coord.db.connect() as conn:
+            wp_row = conn.execute(
+                "SELECT rel_path FROM wiki_pages WHERE page_id = ? LIMIT 1",
+                (f"topic_{norm_slug}",),
+            ).fetchone()
+            if wp_row is not None and str(wp_row["rel_path"] or "").strip():
+                existing_rel = str(wp_row["rel_path"])
+                existing_abs = coord.vault_dir / existing_rel
     existing_body = parse_markdown_file(existing_abs).body if existing_abs.exists() else ""
 
     compile_prompt = (
@@ -177,6 +195,13 @@ async def compile_single_topic(
     compiled = await router.complete_json(compile_prompt, TopicCompileOutput, model_alias="batch")
     safe_body_md, _ = coord.sanitize_citations(compiled.body_md)
     now_iso = datetime.now(timezone.utc).isoformat()
+    if not existing_abs.exists():
+        fname = format_vault_filename("topic", compiled.title, timestamp=now_iso, timezone_name=coord.timezone_name)
+        existing_rel = f"wiki/topics/{fname}"
+        seq = 2
+        while (coord.vault_dir / existing_rel).exists():
+            existing_rel = f"wiki/topics/{fname[:-3]}_{seq}.md"
+            seq += 1
     coord.save_wiki_page(
         existing_rel,
         {

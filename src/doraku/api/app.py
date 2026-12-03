@@ -42,12 +42,12 @@ from doraku.ingest.plugins.bookmarks import create_bookmark_plugins, sync_bookma
 from doraku.ingest.plugins.rss import RssSourcePlugin, upsert_rss_entries
 from doraku.ingest.search import ActiveSearchPlugin, run_active_search
 from doraku.llm.cold_start import run_cold_start_synthesis
+from doraku.llm.focus_classifier import FocusReclassifier, classify_documents_for_focus_items
 from doraku.llm.proposals import generate_proposals_for_documents
 from doraku.llm.rating import rate_document
 from doraku.llm.recommend import build_today_recommendations
 from doraku.llm.router import LLMRouter
 from doraku.llm.search_queries import SearchQueryPlan
-from doraku.llm.wiki_compiler import compile_documents_incrementally
 from doraku.observability.logger import StructuredLogger
 from doraku.plugins.registry import PluginRegistry
 from doraku.storage.coordinator import StorageCoordinator
@@ -160,7 +160,11 @@ def _register_job_handlers(container: DorakuContainer) -> None:
             container.llm_router,
             timezone_name=container.cfg.timezone,
         )
-        compiled = await compile_documents_incrementally(container.coord, container.llm_router, unrated)
+        compiled = await classify_documents_for_focus_items(
+            container.coord,
+            container.llm_router,
+            doc_ids=unrated,
+        )
         props = await generate_proposals_for_documents(container.coord, container.llm_router, unrated)
         return {
             "rated": len(unrated),
@@ -240,7 +244,7 @@ def create_app(
     acquire_lock: bool = True,
 ) -> FastAPI:
     db = Database(cfg.db_path)
-    coord = StorageCoordinator(cfg.vault_dir, cfg.runtime_dir, db)
+    coord = StorageCoordinator(cfg.vault_dir, cfg.runtime_dir, db, timezone_name=cfg.timezone)
     logger = StructuredLogger(cfg.logs_dir, retention_days=cfg.log_retention_days, mirror_stdout=False)
     event_bus = JobEventBus()
     runner = JobRunner(db, logger, event_bus)
@@ -296,6 +300,7 @@ def create_app(
         logger,
     )
     crawl_lock = asyncio.Lock()
+    focus_reclassifier = FocusReclassifier(coord, resolved_router, event_bus, logger)
     pipeline = PipelineOrchestrator(
         db,
         coord,
@@ -325,6 +330,7 @@ def create_app(
         agent_reach_login=agent_reach_login,
         crawl_lock=crawl_lock,
         pipeline=pipeline,
+        focus_reclassifier=focus_reclassifier,
     )
     _register_job_handlers(container)
 

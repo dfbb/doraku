@@ -110,6 +110,9 @@ export interface PipelineStatusResponse {
     rated_done: number;
     rated_total: number;
     rated_failed: number;
+    classified_done?: number;
+    classified_total?: number;
+    classified_failed?: number;
     extracted_done: number;
     extracted_total: number;
     extracted_failed: number;
@@ -190,6 +193,7 @@ const STAGE_LABELS: Record<string, string> = {
   crawl_item: "条目抓取",
   draft_focus: "当前关注",
   rate: "文档评分",
+  classify_focus: "关注问题归类",
   extract: "事实抽取",
   compile_topic: "专题编译",
   digest: "今日摘要",
@@ -839,36 +843,56 @@ export function ProgressPage({ onNavigateOnboarding, onNavigateReading }: Progre
             </div>
 
             <div className="mini-bar-row">
-              <span className="mini-bar-label">事实抽取</span>
+              <span className="mini-bar-label">关注问题归类</span>
               <HorizontalBar
-                done={data?.compile.extracted_done ?? 0}
-                failed={data?.compile.extracted_failed ?? 0}
-                total={data?.compile.extracted_total ?? 0}
+                done={data?.compile.classified_done ?? 0}
+                failed={data?.compile.classified_failed ?? 0}
+                total={data?.compile.classified_total ?? 0}
                 fillKind="ok"
                 small
-                label="事实抽取进度"
+                label="关注问题归类进度"
               />
               <span className="mini-bar-count tabular">
-                {data?.compile.extracted_done ?? 0}/{data?.compile.extracted_total ?? 0}
-                {(data?.compile.extracted_failed ?? 0) > 0 ? ` (!${data?.compile.extracted_failed})` : ""}
+                {data?.compile.classified_done ?? 0}/{data?.compile.classified_total ?? 0}
+                {(data?.compile.classified_failed ?? 0) > 0 ? ` (!${data?.compile.classified_failed})` : ""}
               </span>
             </div>
 
-            <div className="mini-bar-row">
-              <span className="mini-bar-label">专题 Wiki 编译</span>
-              <HorizontalBar
-                done={data?.compile.topics_done ?? 0}
-                failed={data?.compile.topics_failed ?? 0}
-                total={data?.compile.topics_total ?? 0}
-                fillKind="ok"
-                small
-                label="专题 Wiki 编译进度"
-              />
-              <span className="mini-bar-count tabular">
-                {data?.compile.topics_done ?? 0}/{data?.compile.topics_total ?? 0}
-                {(data?.compile.topics_failed ?? 0) > 0 ? ` (!${data?.compile.topics_failed})` : ""}
-              </span>
-            </div>
+            {(data?.compile.extracted_total ?? 0) > 0 && (
+              <div className="mini-bar-row">
+                <span className="mini-bar-label">事实抽取</span>
+                <HorizontalBar
+                  done={data?.compile.extracted_done ?? 0}
+                  failed={data?.compile.extracted_failed ?? 0}
+                  total={data?.compile.extracted_total ?? 0}
+                  fillKind="ok"
+                  small
+                  label="事实抽取进度"
+                />
+                <span className="mini-bar-count tabular">
+                  {data?.compile.extracted_done ?? 0}/{data?.compile.extracted_total ?? 0}
+                  {(data?.compile.extracted_failed ?? 0) > 0 ? ` (!${data?.compile.extracted_failed})` : ""}
+                </span>
+              </div>
+            )}
+
+            {(data?.compile.topics_total ?? 0) > 0 && (
+              <div className="mini-bar-row">
+                <span className="mini-bar-label">专题 Wiki 编译</span>
+                <HorizontalBar
+                  done={data?.compile.topics_done ?? 0}
+                  failed={data?.compile.topics_failed ?? 0}
+                  total={data?.compile.topics_total ?? 0}
+                  fillKind="ok"
+                  small
+                  label="专题 Wiki 编译进度"
+                />
+                <span className="mini-bar-count tabular">
+                  {data?.compile.topics_done ?? 0}/{data?.compile.topics_total ?? 0}
+                  {(data?.compile.topics_failed ?? 0) > 0 ? ` (!${data?.compile.topics_failed})` : ""}
+                </span>
+              </div>
+            )}
           </div>
         </div>
       </section>

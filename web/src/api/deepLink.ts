@@ -1,5 +1,11 @@
 export type RouteKey = "reading" | "wiki" | "studio" | "onboarding" | "progress";
-export type WikiSubTab = "pages" | "proposals" | "viewpoints";
+export type WikiSubTab =
+  | "focus"
+  | "outputs"
+  | "methodology"
+  | "worldview"
+  | "proposals"
+  | "viewpoints";
 
 export interface DeepLinkTarget {
   route: RouteKey;
@@ -25,7 +31,7 @@ export function shouldAutoEnterWizard(
   if (wizardCompleted) return false;
   if (initialLink.docId || initialLink.proposalId) return false;
   if (initialLink.route === "progress" || pathname.startsWith("/progress")) return false;
-  if (initialLink.wikiTab !== "pages") return false;
+  if (initialLink.wikiTab !== "focus") return false;
   return true;
 }
 
@@ -37,11 +43,19 @@ export function parseDeepLink(pathname: string, search: string): DeepLinkTarget 
   const proposalId = params.get("proposal")?.trim() || null;
   const rawTab = params.get("tab")?.trim() || "";
 
-  let wikiTab: WikiSubTab = "pages";
+  let wikiTab: WikiSubTab = "focus";
   if (proposalId || rawTab === "proposals") {
     wikiTab = "proposals";
   } else if (rawTab === "viewpoints") {
     wikiTab = "viewpoints";
+  } else if (rawTab === "outputs") {
+    wikiTab = "outputs";
+  } else if (rawTab === "methodology") {
+    wikiTab = "methodology";
+  } else if (rawTab === "worldview") {
+    wikiTab = "worldview";
+  } else if (rawTab === "pages" || rawTab === "focus") {
+    wikiTab = "focus";
   }
 
   return {
@@ -53,6 +67,6 @@ export function parseDeepLink(pathname: string, search: string): DeepLinkTarget 
   };
 }
 
-export function resolveTabAfterPageLoad(currentTab: WikiSubTab, switchToPages: boolean): WikiSubTab {
-  return switchToPages ? "pages" : currentTab;
+export function resolveTabAfterPageLoad(currentTab: WikiSubTab, switchToFocus: boolean): WikiSubTab {
+  return switchToFocus ? "focus" : currentTab;
 }

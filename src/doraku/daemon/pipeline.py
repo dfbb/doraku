@@ -24,6 +24,7 @@ from doraku.llm.cold_start import (
     synthesize_current_focus_draft,
     synthesize_personal_core_drafts,
 )
+from doraku.llm.focus_classifier import classify_documents_for_focus_items
 from doraku.llm.proposals import generate_proposals_for_documents
 from doraku.llm.rating import rate_document
 from doraku.llm.recommend import build_today_recommendations
@@ -830,7 +831,7 @@ class PipelineOrchestrator:
             for c in cps
         )
         has_open_media_cp = any(
-            c["stage"] in {"crawl_list", "crawl_item", "draft_focus", "rate", "extract", "compile_topic", "digest"}
+            c["stage"] in {"crawl_list", "crawl_item", "draft_focus", "rate", "classify_focus", "extract", "compile_topic", "digest"}
             and c["status"] in allowed_statuses
             for c in cps
         )
@@ -1687,14 +1688,10 @@ class PipelineOrchestrator:
 
         title = str(doc_row["title"] or doc_id)
         self._seed_checkpoint(run_id, "compile", "rate", doc_id, source_id=source_id, status="pending", detail={"title": title, "doc_id": doc_id})
-        self._seed_checkpoint(run_id, "compile", "extract", doc_id, source_id=source_id, status="pending", detail={"title": title, "doc_id": doc_id})
 
         rate_cp = self._get_checkpoint(run_id, "rate", doc_id)
-        extract_cp = self._get_checkpoint(run_id, "extract", doc_id)
         allowed = {"pending", "running", "failed"} if retry_failed else {"pending", "running"}
-        needs_work = (rate_cp is not None and rate_cp["status"] in allowed) or (
-            extract_cp is not None and extract_cp["status"] in allowed
-        )
+        needs_work = rate_cp is not None and rate_cp["status"] in allowed
         self._sync_run_counters(run_id)
         if needs_work:
             queued_doc_ids.add(doc_id)
@@ -1714,11 +1711,57 @@ class PipelineOrchestrator:
         ):
             await self._execute_rate_cp(run_id, doc_id, source_id)
 
-        extract_cp = self._get_checkpoint(run_id, "extract", doc_id)
-        if extract_cp is not None and (
-            extract_cp["status"] in {"pending", "running"} or (extract_cp["status"] == "failed" and retry_failed)
-        ):
-            await self._execute_extract_cp(run_id, doc_id, source_id)
+    async def _execute_classify_focus_batch(
+        self,
+        run_id: str,
+        batch_doc_ids: list[str],
+    ) -> None:
+        if not batch_doc_ids:
+            return
+        for did in batch_doc_ids:
+            cp = self._get_checkpoint(run_id, "classify_focus", did)
+            src_id = str(cp["source_id"]) if cp else ""
+            self._update_checkpoint(run_id, "compile", "classify_focus", did, source_id=src_id, status="running", error_msg="")
+        self._sync_run_counters(run_id)
+        try:
+            with bind_llm_usage_context(run_id, "classify_focus"):
+                res = await classify_documents_for_focus_items(
+                    self.coord,
+                    self.llm_router,
+                    doc_ids=batch_doc_ids,
+                    batch_size=len(batch_doc_ids),
+                    max_concurrency=1,
+                )
+            tagged = int(res.get("tagged_relations") or 0)
+            for did in batch_doc_ids:
+                cp = self._get_checkpoint(run_id, "classify_focus", did)
+                src_id = str(cp["source_id"]) if cp else ""
+                self._update_checkpoint(
+                    run_id,
+                    "compile",
+                    "classify_focus",
+                    did,
+                    source_id=src_id,
+                    status="done",
+                    detail={"doc_id": did, "tagged_relations": tagged},
+                )
+        except Exception as exc:
+            err_text = _safe_error(exc)
+            for did in batch_doc_ids:
+                cp = self._get_checkpoint(run_id, "classify_focus", did)
+                src_id = str(cp["source_id"]) if cp else ""
+                self._update_checkpoint(
+                    run_id,
+                    "compile",
+                    "classify_focus",
+                    did,
+                    source_id=src_id,
+                    status="failed",
+                    error_msg=err_text,
+                    increment_retry=True,
+                )
+        finally:
+            self._sync_run_counters(run_id)
 
     async def _run_media_and_compile(self, run_id: str, *, retry_failed: bool) -> None:
         try:
@@ -1806,38 +1849,57 @@ class PipelineOrchestrator:
             focus_task = asyncio.create_task(_stage_b_task())
             try:
                 await asyncio.gather(crawl_task, *worker_tasks)
+                await focus_task
 
-                # Collect affected topic slugs across all completed extract checkpoints
+                # Classify all crawled external documents against current focus items (M:N tags)
                 self._set_run_stage(run_id, "compile")
-                affected_topics = self._collect_affected_topics(run_id)
-                if affected_topics:
-                    for slug in affected_topics:
+                crawled_doc_ids = self._collect_crawled_doc_ids(run_id)
+                if crawled_doc_ids:
+                    with self.db.connect() as conn:
+                        focus_count = int(conn.execute("SELECT COUNT(*) FROM focus_items").fetchone()[0])
+                        doc_meta = {
+                            str(r["id"]): str(r["title"] or r["id"])
+                            for r in conn.execute(
+                                f"SELECT id, title FROM documents WHERE id IN ({','.join('?' for _ in crawled_doc_ids)})",
+                                tuple(crawled_doc_ids),
+                            ).fetchall()
+                        }
+                        src_map = {}
+                        for r in conn.execute(
+                            "SELECT source_id, detail_json FROM pipeline_checkpoints WHERE run_id = ? AND stage = 'crawl_item' AND status = 'done'",
+                            (run_id,),
+                        ).fetchall():
+                            d_json = json.loads(str(r["detail_json"] or "{}"))
+                            if d_json.get("doc_id"):
+                                src_map[str(d_json["doc_id"])] = str(r["source_id"] or "")
+
+                    for did in crawled_doc_ids:
                         self._seed_checkpoint(
                             run_id,
                             "compile",
-                            "compile_topic",
-                            slug,
-                            status="pending",
-                            detail={"title": f"专题 {slug}", "topic_slug": slug},
+                            "classify_focus",
+                            did,
+                            source_id=src_map.get(did, ""),
+                            status="pending" if focus_count > 0 else "skipped",
+                            detail={"title": doc_meta.get(did, did), "doc_id": did},
                         )
                     self._sync_run_counters(run_id, force_emit=True)
 
-                    with self.db.connect() as conn:
-                        snap_rows = conn.execute(
-                            "SELECT id, extracted_json FROM extraction_snapshots ORDER BY id ASC"
-                        ).fetchall()
-                        all_snaps = [(int(r["id"]), json.loads(str(r["extracted_json"]))) for r in snap_rows]
+                    if focus_count > 0:
+                        allowed_cf = {"pending", "running", "failed"} if retry_failed else {"pending", "running"}
+                        pending_cf_docs = [
+                            did
+                            for did in crawled_doc_ids
+                            if (cp := self._get_checkpoint(run_id, "classify_focus", did)) is not None
+                            and cp["status"] in allowed_cf
+                        ]
+                        batches = [pending_cf_docs[i : i + 20] for i in range(0, len(pending_cf_docs), 20)]
 
-                    async def _compile_one_topic(slug: str) -> None:
-                        cp = self._get_checkpoint(run_id, "compile_topic", slug)
-                        if cp is not None and (cp["status"] in {"done", "skipped"} or (cp["status"] == "failed" and not retry_failed)):
-                            return
-                        async with sem:
-                            await self._execute_compile_topic_cp(run_id, slug, all_snaps=all_snaps)
+                        async def _run_cf_batch(b: list[str]) -> None:
+                            async with sem:
+                                await self._execute_classify_focus_batch(run_id, b)
 
-                    await asyncio.gather(*(_compile_one_topic(slug) for slug in affected_topics))
-
-                await focus_task
+                        await asyncio.gather(*(_run_cf_batch(b) for b in batches))
             except BaseException:
                 for t in (crawl_task, focus_task, *worker_tasks):
                     if not t.done():
@@ -2018,6 +2080,8 @@ class PipelineOrchestrator:
             await self._execute_draft_focus_cp(run_id)
         elif stage == "rate":
             await self._execute_rate_cp(run_id, item_key, source_id)
+        elif stage == "classify_focus":
+            await self._execute_classify_focus_batch(run_id, [item_key])
         elif stage == "extract":
             await self._execute_extract_cp(run_id, item_key, source_id)
             processed_doc_ids.append(item_key)
@@ -2030,6 +2094,29 @@ class PipelineOrchestrator:
             raise ValueError(f"Unsupported checkpoint stage: {stage}")
 
         if processed_doc_ids:
+            with self.db.connect() as conn:
+                has_focus = int(conn.execute("SELECT COUNT(*) FROM focus_items").fetchone()[0]) > 0
+                doc_titles = {
+                    str(r["id"]): str(r["title"] or r["id"])
+                    for r in conn.execute(
+                        f"SELECT id, title FROM documents WHERE id IN ({','.join('?' for _ in processed_doc_ids)})",
+                        tuple(processed_doc_ids),
+                    ).fetchall()
+                }
+            if has_focus:
+                for did in processed_doc_ids:
+                    self._seed_checkpoint(
+                        run_id,
+                        "compile",
+                        "classify_focus",
+                        did,
+                        source_id=source_id,
+                        status="pending",
+                        detail={"title": doc_titles.get(did, did), "doc_id": did},
+                    )
+                await self._execute_classify_focus_batch(run_id, processed_doc_ids)
+                self.coord.rebuild_index_md()
+
             affected_topics = self._collect_affected_topics(run_id, doc_ids=processed_doc_ids)
             if affected_topics:
                 for slug in affected_topics:
@@ -2108,6 +2195,9 @@ class PipelineOrchestrator:
                     "rated_done": 0,
                     "rated_total": 0,
                     "rated_failed": 0,
+                    "classified_done": 0,
+                    "classified_total": 0,
+                    "classified_failed": 0,
                     "extracted_done": 0,
                     "extracted_total": 0,
                     "extracted_failed": 0,
@@ -2159,6 +2249,7 @@ class PipelineOrchestrator:
         crawl_item_cps = [c for c in cps if c["stage"] == "crawl_item"]
         focus_cps = [c for c in cps if c["stage"] == "draft_focus"]
         rate_cps = [c for c in cps if c["stage"] == "rate"]
+        classify_cps = [c for c in cps if c["stage"] == "classify_focus"]
         extract_cps = [c for c in cps if c["stage"] == "extract"]
         topic_cps = [c for c in cps if c["stage"] == "compile_topic"]
         compile_lane_cps = [c for c in cps if c["lane"] == "compile"]
@@ -2210,6 +2301,7 @@ class PipelineOrchestrator:
         wiki_done, wiki_total, wiki_failed = _count_group(compile_lane_cps)
         wiki_running = any(c["status"] == "running" for c in compile_lane_cps)
         rated_done, rated_total, rated_failed = _count_group(rate_cps)
+        cls_done, cls_total, cls_failed = _count_group(classify_cps)
         ext_done, ext_total, ext_failed = _count_group(extract_cps)
         top_done, top_total, top_failed = _count_group(topic_cps)
 
@@ -2331,6 +2423,9 @@ class PipelineOrchestrator:
                 "rated_done": rated_done,
                 "rated_total": rated_total,
                 "rated_failed": rated_failed,
+                "classified_done": cls_done,
+                "classified_total": cls_total,
+                "classified_failed": cls_failed,
                 "extracted_done": ext_done,
                 "extracted_total": ext_total,
                 "extracted_failed": ext_failed,

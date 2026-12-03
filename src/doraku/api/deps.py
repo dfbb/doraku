@@ -16,6 +16,7 @@ from doraku.ingest.agent_reach_login import AgentReachLoginService
 from doraku.ingest.cookies import CookieStore
 from doraku.ingest.plugins.rss import RssSourcePlugin
 from doraku.ingest.search import ActiveSearchPlugin
+from doraku.llm.focus_classifier import FocusReclassifier
 from doraku.llm.router import LLMRouter
 from doraku.observability.logger import StructuredLogger
 from doraku.plugins.registry import PluginRegistry
@@ -43,6 +44,7 @@ class DorakuContainer:
     crawl_lock: asyncio.Lock
     pipeline: PipelineOrchestrator
     session_token: str = ""
+    focus_reclassifier: FocusReclassifier | None = None
     extra: dict[str, Any] | None = None
 
 

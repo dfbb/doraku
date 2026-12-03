@@ -17,8 +17,8 @@ from doraku.config import local_today
 from doraku.ingest.dedup import canonicalize_url, ingest_document
 from doraku.ingest.media import format_markdown, localize_markdown_images, unwrap_redirect_url
 from doraku.ingest.plugins.base import ItemRef, SyncOutcome
+from doraku.llm.focus_classifier import classify_documents_for_focus_items
 from doraku.llm.rating import rate_document, set_manual_rating, set_stance
-from doraku.llm.wiki_compiler import extract_single_document
 from doraku.storage.markdown import new_id
 
 router = APIRouter(prefix="/api/v1", tags=["feed"], dependencies=[Depends(require_auth)])
@@ -270,11 +270,11 @@ def _schedule_rss_post_ingest(c: DorakuContainer, doc_id: str) -> None:
         except Exception as exc:
             c.logger.log("WARN", "api.rss_open", f"background rating failed for {doc_id}: {exc}")
         try:
-            await extract_single_document(c.coord, c.llm_router, doc_id)
+            await classify_documents_for_focus_items(c.coord, c.llm_router, doc_ids=[doc_id])
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            c.logger.log("WARN", "api.rss_open", f"background extract failed for {doc_id}: {exc}")
+            c.logger.log("WARN", "api.rss_open", f"background focus tag failed for {doc_id}: {exc}")
 
     task = asyncio.create_task(_run())
     _RSS_OPEN_BG_TASKS.add(task)

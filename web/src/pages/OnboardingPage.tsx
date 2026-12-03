@@ -1,13 +1,18 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { apiClient } from "../api/client";
-import { MarkdownEditor } from "../components/MarkdownEditor";
 import { OnboardingWizardFlow } from "../components/OnboardingWizardFlow";
+import {
+  ProfileCardList,
+  type ProfileCardDraft,
+  type ProfileCardItem,
+} from "../components/ProfileCardList";
 
-interface DraftItem {
+interface ProfileDraftData {
+  kind: "methodology" | "worldview" | "focus";
   exists: boolean;
-  rel_path: string;
   status: string;
-  body: string;
+  title: string;
+  items: ProfileCardItem[];
 }
 
 interface OnboardingPageProps {
@@ -21,37 +26,49 @@ const DRAFT_STAGE_NOTES: Record<"methodology" | "worldview" | "focus", string> =
   focus: "阶段 B：完成媒体抓取后结合近期关注线索自动生成",
 };
 
-export function OnboardingPage({ onOpenQuote, onNavigateProgress }: OnboardingPageProps) {
-  const [drafts, setDrafts] = useState<Record<string, DraftItem>>({});
+export function OnboardingPage({ onNavigateProgress }: OnboardingPageProps) {
+  const [profiles, setProfiles] = useState<Partial<Record<"methodology" | "worldview" | "focus", ProfileDraftData>>>({});
   const [activeDraft, setActiveDraft] = useState<"methodology" | "worldview" | "focus">("methodology");
+  const [addSignal, setAddSignal] = useState(0);
   const [statusMsg, setStatusMsg] = useState("");
   const [errorMsg, setErrorMsg] = useState("");
 
-  async function loadDrafts() {
+  const loadProfiles = useCallback(async () => {
     try {
-      const d = await apiClient.get<Record<string, DraftItem>>("/api/v1/onboarding/drafts");
-      setDrafts(d);
+      const [m, w, f] = await Promise.all([
+        apiClient.get<ProfileDraftData>("/api/v1/wiki/profile/methodology"),
+        apiClient.get<ProfileDraftData>("/api/v1/wiki/profile/worldview"),
+        apiClient.get<ProfileDraftData>("/api/v1/wiki/profile/focus"),
+      ]);
+      setProfiles({ methodology: m, worldview: w, focus: f });
       setErrorMsg("");
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     }
-  }
-
-  useEffect(() => {
-    void loadDrafts();
   }, []);
 
-  async function handleSaveDraft() {
-    const cur = drafts[activeDraft];
-    if (!cur) return;
-    try {
-      await apiClient.put(`/api/v1/onboarding/drafts/${activeDraft}`, { body: cur.body });
-      setStatusMsg(`已保存草案 ${activeDraft}`);
-      setErrorMsg("");
-      await loadDrafts();
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
-    }
+  useEffect(() => {
+    void loadProfiles();
+  }, [loadProfiles]);
+
+  async function handleAdd(draft: ProfileCardDraft & { after_id?: string | null }) {
+    await apiClient.post(`/api/v1/wiki/profile/${activeDraft}/items`, draft);
+    setStatusMsg("已新增条目并提交本地 Git。");
+    await loadProfiles();
+  }
+
+  async function handleUpdate(id: string, draft: ProfileCardDraft) {
+    await apiClient.put(`/api/v1/wiki/profile/${activeDraft}/items/${encodeURIComponent(id)}`, draft);
+    setStatusMsg("已保存条目修改。");
+    await loadProfiles();
+  }
+
+  async function handleDelete(id: string) {
+    await apiClient.requestJson(`/api/v1/wiki/profile/${activeDraft}/items/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    });
+    setStatusMsg("已删除条目。");
+    await loadProfiles();
   }
 
   async function handleConfirmDraft() {
@@ -59,7 +76,7 @@ export function OnboardingPage({ onOpenQuote, onNavigateProgress }: OnboardingPa
       await apiClient.post(`/api/v1/onboarding/drafts/${activeDraft}/confirm`);
       setStatusMsg(`已确认正式生效：${activeDraft}`);
       setErrorMsg("");
-      await loadDrafts();
+      await loadProfiles();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     }
@@ -70,16 +87,13 @@ export function OnboardingPage({ onOpenQuote, onNavigateProgress }: OnboardingPa
       await apiClient.post("/api/v1/onboarding/drafts/all/confirm");
       setStatusMsg("已确认全部已生成的个人基础档案生效。");
       setErrorMsg("");
-      await loadDrafts();
+      await loadProfiles();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     }
   }
 
-  const currentDraft = drafts[activeDraft];
-  const citedRefs = Array.from(
-    (currentDraft?.body ?? "").matchAll(/\[\[([A-Za-z0-9_-]+)@v\d+#([^\]]+)\]\]/g),
-  );
+  const currentProfile = profiles[activeDraft];
 
   return (
     <div className="workspace" style={{ display: "flex", flexDirection: "column", gap: "20px" }}>
@@ -92,28 +106,28 @@ export function OnboardingPage({ onOpenQuote, onNavigateProgress }: OnboardingPa
             window.history.pushState({}, "", "/progress");
           }
         }}
-        onDraftsUpdated={() => void loadDrafts()}
+        onDraftsUpdated={() => void loadProfiles()}
       />
 
       <section className="surface">
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "12px", flexWrap: "wrap", marginBottom: "10px" }}>
           <div>
             <h2 className="section-heading" style={{ margin: 0 }}>
-              三份个人基础档案草案审阅与确认
+              三份个人基础档案卡片审阅与确认
             </h2>
             <p style={{ margin: "4px 0 0", fontSize: "var(--text-sm)", color: "var(--ink-muted)" }}>
-              方法论与世界观在「第 1 步个人目录导入」后即时生成（阶段 A）；当前关注四象限在「第 3 步媒体抓取」完成后生成（阶段 B）。
+              方法论与世界观在「第 1 步个人目录导入」后即时生成（阶段 A）；我目前关注的问题在「第 3 步媒体抓取」完成后生成（阶段 B）。
             </p>
           </div>
-          <div className="segmented" role="group" aria-label="草案切换">
+          <div className="segmented" role="group" aria-label="档案切换">
             {(
               [
                 ["methodology", "方法论"],
                 ["worldview", "世界观"],
-                ["focus", "当前关注"],
+                ["focus", "关注问题"],
               ] as const
             ).map(([key, label]) => {
-              const st = drafts[key]?.status ?? "missing";
+              const st = profiles[key]?.status ?? "missing";
               return (
                 <button
                   key={key}
@@ -140,61 +154,39 @@ export function OnboardingPage({ onOpenQuote, onNavigateProgress }: OnboardingPa
           </div>
         )}
 
-        <div className="meta-line">
-          <span>路径：{currentDraft?.rel_path ?? ""}</span>
-          <span>状态：{currentDraft?.status ?? "missing"}</span>
-          <span>生成时机：{DRAFT_STAGE_NOTES[activeDraft]}</span>
+        <div className="meta-line" style={{ justifyContent: "space-between", alignItems: "center" }}>
+          <div style={{ display: "flex", gap: "12px", flexWrap: "wrap" }}>
+            <span>状态：{currentProfile?.status ?? "missing"}</span>
+            <span>条目数：{currentProfile?.items.length ?? 0}</span>
+            <span>生成时机：{DRAFT_STAGE_NOTES[activeDraft]}</span>
+          </div>
+          <button type="button" className="btn-subtle" onClick={() => setAddSignal((n) => n + 1)}>
+            + 新增条目
+          </button>
         </div>
 
-        <MarkdownEditor
-          value={currentDraft?.body ?? ""}
-          onChange={(next) =>
-            setDrafts((prev) => ({
-              ...prev,
-              [activeDraft]: {
-                ...(prev[activeDraft] ?? { exists: true, rel_path: "", status: "draft", body: "" }),
-                body: next,
-              },
-            }))
-          }
+        <ProfileCardList
+          kind={activeDraft}
+          items={currentProfile?.items ?? []}
+          externalAddSignal={addSignal}
+          onAdd={handleAdd}
+          onUpdate={handleUpdate}
+          onDelete={handleDelete}
         />
 
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "10px", flexWrap: "wrap", marginTop: "12px" }}>
-          <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
-            <button type="button" className="btn-subtle" onClick={() => void handleSaveDraft()}>
-              保存修改
-            </button>
-            <button type="button" className="btn-subtle" onClick={() => void handleConfirmAll()}>
-              全部确认生效
-            </button>
-          </div>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "10px", flexWrap: "wrap", marginTop: "14px" }}>
+          <button type="button" className="btn-subtle" onClick={() => void handleConfirmAll()}>
+            全部确认生效
+          </button>
           <button
             type="button"
             className="btn-primary"
-            disabled={!currentDraft?.exists}
+            disabled={!currentProfile?.exists}
             onClick={() => void handleConfirmDraft()}
           >
             确认此档案生效
           </button>
         </div>
-
-        {citedRefs.length > 0 && (
-          <div style={{ marginTop: "16px", paddingTop: "12px", borderTop: "1px solid var(--border-hairline)" }}>
-            <div className="field-label">草案引用的本人原话锚点（点击回跳定位）</div>
-            <div style={{ display: "flex", flexWrap: "wrap", gap: "8px" }}>
-              {citedRefs.slice(0, 12).map((m, idx) => (
-                <button
-                  key={`${m[1]}-${m[2]}-${idx}`}
-                  type="button"
-                  className="link-action"
-                  onClick={() => onOpenQuote(m[1], m[2])}
-                >
-                  {m[1]}#{m[2]}
-                </button>
-              ))}
-            </div>
-          </div>
-        )}
       </section>
     </div>
   );

@@ -7,9 +7,20 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 from doraku.config import local_today
-from doraku.storage.coordinator import StorageCoordinator
+from doraku.storage.coordinator import StorageCoordinator, format_vault_filename
 from doraku.storage.db import Database
 from doraku.storage.markdown import new_id, parse_markdown_file
+from doraku.storage.profile_cards import add_profile_card, strip_citations
+
+
+def _unique_wiki_rel(coord: StorageCoordinator, dir_rel: str, source: str, title: str, ts: str) -> str:
+    fname = format_vault_filename(source, title, timestamp=ts, timezone_name=coord.timezone_name)
+    candidate = f"{dir_rel}/{fname}"
+    seq = 2
+    while (coord.vault_dir / candidate).exists():
+        candidate = f"{dir_rel}/{fname[:-3]}_{seq}.md"
+        seq += 1
+    return candidate
 
 
 class ProposalCheckOutput(BaseModel):
@@ -100,8 +111,8 @@ async def generate_proposals_for_documents(
 
         prop_id = new_id("prop_")
         now = _utc_now_iso()
-        rel_path = f"wiki/proposals/{prop_id}.md"
         title = out.title.strip() or f"提案：{doc['title']}"
+        rel_path = _unique_wiki_rel(coord, "wiki/proposals", "proposal", title, now)
         fm: dict[str, Any] = {
             "id": prop_id,
             "proposal_type": out.proposal_type,
@@ -232,6 +243,10 @@ def apply_proposal_action(
             if not target_id:
                 raise ValueError(f"revise_viewpoint proposal {prop_id} requires a non-empty target_id")
             target_rel = f"wiki/me/viewpoints/{target_id}.md"
+            with coord.db.connect() as conn:
+                vp_row = conn.execute("SELECT rel_path FROM viewpoints WHERE id = ?", (target_id,)).fetchone()
+                if vp_row is not None and str(vp_row["rel_path"] or "").strip():
+                    target_rel = str(vp_row["rel_path"])
             vp_abs = coord.vault_dir / target_rel
             if not vp_abs.exists():
                 raise KeyError(f"Target viewpoint file missing: {target_rel}")
@@ -299,7 +314,7 @@ def apply_proposal_action(
 
         elif proposal_type == "prediction_draft":
             pred_id = target_id or new_id("pred_")
-            target_rel = f"wiki/me/predictions/{pred_id}.md"
+            target_rel = _unique_wiki_rel(coord, "wiki/me/predictions", "prediction", str(prop_row["title"]), now)
             deadline = str(prop_fm.get("deadline") or _today_str())
             confidence = float(prop_fm.get("confidence") or 0.6)
             pred_fm = {
@@ -346,38 +361,20 @@ def apply_proposal_action(
             resulting_version = 1
 
         elif proposal_type in {"methodology_patch", "worldview_patch"}:
-            target_rel = (
-                "wiki/me/methodology.md"
-                if proposal_type == "methodology_patch"
-                else "wiki/me/worldview.md"
-            )
-            abs_target = coord.vault_dir / target_rel
-            if abs_target.exists():
-                parsed_doc = parse_markdown_file(abs_target)
-                doc_fm = dict(parsed_doc.frontmatter)
-                doc_body = parsed_doc.body
-            else:
-                doc_fm = {"title": "我的方法论" if proposal_type == "methodology_patch" else "我的世界观", "status": "confirmed"}
-                doc_body = f"# {doc_fm['title']}\n"
-            cites = " ".join(f"[[{ref}]]" for ref in evidence_refs)
-            updated_body = (
-                doc_body.rstrip()
-                + f"\n\n## 修订补丁 ({_today_str()}, {prop_id})\n{statement}\n"
-                + (f"\n证据：{cites}\n" if cites else "")
-            )
-            coord.save_wiki_page(
-                target_rel,
-                doc_fm,
-                updated_body,
-                validate_refs=bool(evidence_refs),
-                log_event=(proposal_type, prop_id),
+            kind = "methodology" if proposal_type == "methodology_patch" else "worldview"
+            target_rel = f"wiki/me/{kind}.md"
+            add_profile_card(
+                coord,
+                kind,
+                title=str(prop_row["title"]),
+                detail=strip_citations(statement),
             )
             resulting_version = 1
 
         else:
             # new_viewpoint (default)
             vp_id = target_id or new_id("vp_")
-            target_rel = f"wiki/me/viewpoints/{vp_id}.md"
+            target_rel = _unique_wiki_rel(coord, "wiki/me/viewpoints", "viewpoint", str(prop_row["title"]), now)
             vp_fm = {
                 "id": vp_id,
                 "title": str(prop_row["title"]),
@@ -467,6 +464,10 @@ def edit_viewpoint_directly(
 ) -> dict[str, Any]:
     with coord._thread_lock:
         rel_path = f"wiki/me/viewpoints/{vp_id}.md"
+        with coord.db.connect() as conn:
+            vp_row = conn.execute("SELECT rel_path FROM viewpoints WHERE id = ?", (vp_id,)).fetchone()
+            if vp_row is not None and str(vp_row["rel_path"] or "").strip():
+                rel_path = str(vp_row["rel_path"])
         abs_path = coord.vault_dir / rel_path
         if not abs_path.exists():
             raise KeyError(f"Unknown viewpoint: {vp_id}")

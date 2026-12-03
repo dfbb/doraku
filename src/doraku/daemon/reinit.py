@@ -33,6 +33,8 @@ _WIKI_FILES_TO_REMOVE = (
 )
 
 _TABLES_TO_CLEAR = (
+    "document_focus_tags",
+    "focus_items",
     "pipeline_checkpoints",
     "pipeline_runs",
     "job_phases",
@@ -127,6 +129,11 @@ def reinit_workspace(cfg: DorakuConfig, *, acquire_lock: bool = True) -> dict[st
 
     try:
         db.init_schema()
+        coord.git.ensure_repo()
+        tag_info = coord.git.tag_current(
+            "pre-reinit",
+            "Snapshot of old wiki before --reinit",
+        )
 
         for rel in _RAW_SUBDIRS_TO_CLEAR:
             _clear_directory(coord.vault_dir / rel)
@@ -178,6 +185,10 @@ def reinit_workspace(cfg: DorakuConfig, *, acquire_lock: bool = True) -> dict[st
 
         preserved_wiki_pages, preserved_works = _reindex_preserved_fts(db, coord)
         coord.rebuild_index_md()
+        commit_info = coord.git.commit_all(
+            f"reinit: new blank wiki version (previous tagged {tag_info['tag']})",
+            allow_empty=True,
+        )
 
         return {
             "reinitialized": True,
@@ -185,6 +196,9 @@ def reinit_workspace(cfg: DorakuConfig, *, acquire_lock: bool = True) -> dict[st
             "runtime_dir": str(cfg.runtime_dir),
             "preserved_wiki_pages": preserved_wiki_pages,
             "preserved_works": preserved_works,
+            "reinit_tag": tag_info["tag"],
+            "previous_commit": tag_info["commit"],
+            "new_commit": commit_info["commit"],
         }
     finally:
         if acquire_lock:

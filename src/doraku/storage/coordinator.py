@@ -1,17 +1,22 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
 import fcntl
 import hashlib
 import json
 import os
 import re
 import threading
+import unicodedata
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, IO
+from zoneinfo import ZoneInfo
 
 from doraku.storage.db import Database
+from doraku.storage.git_versioning import VaultGitRepo
 from doraku.storage.markdown import (
     BlockRecord,
     atomic_write_text,
@@ -23,6 +28,15 @@ from doraku.storage.markdown import (
 
 CITATION_RE = re.compile(r"\[\[(?P<doc_id>[A-Za-z0-9_\-]+)@v(?P<version>\d+)#(?P<anchor>[^\]]+)\]\]")
 _UNSAFE_SLUG_RE = re.compile(r"[/\\\x00:*?\"<>|]+")
+VAULT_FILENAME_RE = re.compile(r"^[a-z0-9]+_\d{14}_[^/\\]+\.md$")
+
+_SOURCE_FILENAME_ALIASES: dict[str, str] = {
+    "personal_interview": "interview",
+    "personal_speech": "speech",
+    "personal_note": "note",
+    "skill_source": "skill",
+    "bookmark": "web",
+}
 
 
 class CitationValidationError(ValueError):
@@ -42,6 +56,79 @@ def _safe_slug(raw_slug: str) -> str:
     return (cleaned or "untitled")[:80]
 
 
+def _is_cjk_char(ch: str) -> bool:
+    code = ord(ch)
+    return (
+        0x3400 <= code <= 0x4DBF
+        or 0x4E00 <= code <= 0x9FFF
+        or 0xF900 <= code <= 0xFAFF
+        or 0x20000 <= code <= 0x2EBEF
+    )
+
+
+def sanitize_filename_title(title: str, max_cjk: int = 10) -> str:
+    """Strip all punctuation/symbols/whitespace and truncate at max_cjk Chinese-equivalent chars."""
+    max_units = max(2, int(max_cjk) * 2)
+    out: list[str] = []
+    units = 0
+    for ch in (title or "").strip():
+        cat = unicodedata.category(ch)
+        if not cat or cat[0] not in ("L", "N"):
+            continue
+        weight = 2 if _is_cjk_char(ch) else 1
+        if units + weight > max_units:
+            break
+        out.append(ch)
+        units += weight
+    return "".join(out) or "untitled"
+
+
+def normalize_filename_source(source: str) -> str:
+    raw = (source or "").strip().lower()
+    mapped = _SOURCE_FILENAME_ALIASES.get(raw, raw)
+    cleaned = re.sub(r"[^a-z0-9]+", "", mapped)
+    return cleaned or "doc"
+
+
+def _parse_ts_for_filename(timestamp: str | datetime | None, timezone_name: str = "Asia/Shanghai") -> str:
+    dt: datetime | None = None
+    if isinstance(timestamp, datetime):
+        dt = timestamp
+    elif isinstance(timestamp, str) and timestamp.strip():
+        raw = timestamp.strip()
+        try:
+            iso = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+            dt = datetime.fromisoformat(iso)
+        except ValueError:
+            dt = None
+    if dt is None:
+        dt = datetime.now(timezone.utc)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    try:
+        tz = ZoneInfo(timezone_name)
+        dt_local = dt.astimezone(tz)
+    except Exception:
+        dt_local = dt.astimezone()
+    return dt_local.strftime("%Y%m%d%H%M%S")
+
+
+def format_vault_filename(
+    source: str,
+    title: str,
+    *,
+    timestamp: str | datetime | None = None,
+    version: int = 1,
+    timezone_name: str = "Asia/Shanghai",
+) -> str:
+    src = normalize_filename_source(source)
+    ts = _parse_ts_for_filename(timestamp, timezone_name=timezone_name)
+    clean_title = sanitize_filename_title(title, max_cjk=10)
+    if version > 1:
+        return f"{src}_{ts}_{clean_title}_v{version}.md"
+    return f"{src}_{ts}_{clean_title}.md"
+
+
 def _extract_year(frontmatter: dict[str, Any]) -> str:
     pub = str(frontmatter.get("published_at") or "").strip()
     if len(pub) >= 4 and pub[:4].isdigit():
@@ -50,13 +137,61 @@ def _extract_year(frontmatter: dict[str, Any]) -> str:
 
 
 class StorageCoordinator:
-    def __init__(self, vault_dir: Path, runtime_dir: Path, db: Database) -> None:
+    def __init__(
+        self,
+        vault_dir: Path,
+        runtime_dir: Path,
+        db: Database,
+        *,
+        timezone_name: str = "Asia/Shanghai",
+    ) -> None:
         self.vault_dir = Path(vault_dir)
         self.runtime_dir = Path(runtime_dir)
         self.db = db
+        self.timezone_name = timezone_name or "Asia/Shanghai"
+        self.git = VaultGitRepo(self.vault_dir, timezone_name=self.timezone_name)
         self._thread_lock = threading.RLock()
         self._async_lock: asyncio.Lock | None = None
         self._lock_fh: IO[str] | None = None
+        self._git_batch_depth = 0
+        self._git_batch_dirty = False
+
+    @contextmanager
+    def batch_commit(
+        self,
+        message: str,
+        *,
+        tag_before: str | None = None,
+        tag_after: str | None = None,
+        allow_empty: bool = False,
+    ) -> Iterator[None]:
+        with self._thread_lock:
+            is_outermost = self._git_batch_depth == 0
+            if is_outermost:
+                self.git.ensure_repo()
+                if tag_before:
+                    self.git.tag_current(tag_before, f"snapshot before {message}")
+            self._git_batch_depth += 1
+            try:
+                yield
+            except BaseException:
+                self._git_batch_depth -= 1
+                if is_outermost:
+                    self._git_batch_dirty = False
+                raise
+            else:
+                self._git_batch_depth -= 1
+                if is_outermost:
+                    dirty = self._git_batch_dirty
+                    self._git_batch_dirty = False
+                    if dirty or allow_empty or tag_after:
+                        self.git.commit_all(message, allow_empty=allow_empty, tag=tag_after)
+
+    def _maybe_git_commit(self, message: str) -> None:
+        if self._git_batch_depth > 0:
+            self._git_batch_dirty = True
+            return
+        self.git.commit_all(message)
 
     @property
     def async_write_lock(self) -> asyncio.Lock:
@@ -303,10 +438,53 @@ class StorageCoordinator:
             self.ensure_vault_layout()
             year = _extract_year(frontmatter)
             safe_cat = "/".join(_safe_slug(part) for part in Path(category).parts if part not in {"", ".", ".."})
-            safe_name = _safe_slug(slug)
-            filename = f"{doc_id}-{safe_name}.md" if version == 1 else f"{doc_id}-{safe_name}.v{version}.md"
-            rel_path = f"raw/{safe_cat}/{year}/{filename}"
-            norm_rel, abs_path = self._resolve_in_vault(rel_path)
+            title_for_name = str(frontmatter.get("title") or slug)
+
+            discoveries_raw = frontmatter.get("discoveries")
+            first_disc = discoveries_raw[0] if isinstance(discoveries_raw, list) and discoveries_raw and isinstance(discoveries_raw[0], dict) else {}
+            first_channel = str(first_disc.get("channel") or "").strip()
+            if first_channel and first_channel not in {"bookmark", "personal_import"}:
+                source_prefix = first_channel
+            else:
+                source_prefix = str(frontmatter.get("source_type") or "doc")
+            ingest_ts = first_disc.get("discovered_at") or frontmatter.get("created_at")
+
+            existing_rel: str | None = None
+            with self.db.connect() as conn:
+                ver_row = conn.execute(
+                    "SELECT rel_path FROM document_versions WHERE doc_id = ? AND version = ?",
+                    (doc_id, version),
+                ).fetchone()
+                if ver_row is not None:
+                    cand = str(ver_row["rel_path"] or "")
+                    if cand and VAULT_FILENAME_RE.match(Path(cand).name):
+                        existing_rel = cand
+
+            if existing_rel:
+                norm_rel, abs_path = self._resolve_in_vault(existing_rel)
+            else:
+                base_filename = format_vault_filename(
+                    source_prefix,
+                    title_for_name,
+                    timestamp=ingest_ts,
+                    version=version,
+                    timezone_name=self.timezone_name,
+                )
+                rel_path = f"raw/{safe_cat}/{year}/{base_filename}"
+                norm_rel, abs_path = self._resolve_in_vault(rel_path)
+                seq = 2
+                stem = Path(base_filename).stem
+                while abs_path.exists():
+                    owner_id = ""
+                    try:
+                        owner_id = str(parse_markdown_file(abs_path).frontmatter.get("id") or "")
+                    except Exception:
+                        owner_id = ""
+                    if owner_id == doc_id:
+                        break
+                    alt_rel = f"raw/{safe_cat}/{year}/{stem}_{seq}.md"
+                    norm_rel, abs_path = self._resolve_in_vault(alt_rel)
+                    seq += 1
 
             fm = dict(frontmatter)
             fm["id"] = doc_id
@@ -404,6 +582,7 @@ class StorageCoordinator:
 
             self.db.upsert_search_fts(doc_id, "raw", str(fm.get("title") or slug), body)
             self._record_sync_stamp(norm_rel, abs_path, file_sha, rendered)
+            self._maybe_git_commit(f"ingest({normalize_filename_source(source_prefix)}): {title_for_name[:60]}")
             return abs_path
 
     @staticmethod
@@ -483,6 +662,7 @@ class StorageCoordinator:
             if log_event is not None:
                 self.append_wiki_log(log_event[0], log_event[1])
 
+            self._maybe_git_commit(f"wiki({page_type}): {title[:60]}")
             return abs_path
 
     def reconcile_external_edits(self) -> list[str]:
@@ -624,6 +804,8 @@ class StorageCoordinator:
 
                 self._record_sync_stamp(rel_path, abs_path, disk_sha, disk_text)
 
+            if changed:
+                self._maybe_git_commit(f"wiki(external): reconcile {len(changed)} externally edited file(s)")
             return changed
 
     def rebuild_index_md(self) -> Path:
@@ -635,15 +817,36 @@ class StorageCoordinator:
                 ).fetchall()
                 doc_count = conn.execute("SELECT COUNT(*) FROM documents").fetchone()[0]
                 work_count = conn.execute("SELECT COUNT(*) FROM works").fetchone()[0]
+                focus_rows = conn.execute(
+                    """
+                    SELECT f.id, f.title, f.bucket, COUNT(t.doc_id) AS doc_count
+                    FROM focus_items f
+                    LEFT JOIN document_focus_tags t ON t.focus_id = f.id
+                    GROUP BY f.id, f.title, f.bucket
+                    ORDER BY f.sort_order ASC, f.created_at ASC
+                    """
+                ).fetchall()
+                output_count = conn.execute(
+                    "SELECT COUNT(*) FROM documents WHERE is_self = 1 AND source_type IN ('personal_interview', 'personal_speech')"
+                ).fetchone()[0]
 
             lines = [
                 "# Doraku Wiki Index",
                 "",
                 f"- Documents: {doc_count}",
+                f"- Focus Categories: {len(focus_rows)}",
+                f"- Personal Outputs (Interviews & Speeches): {output_count}",
                 f"- Works: {work_count}",
                 "",
-                "## Personal Knowledge (`wiki/me/`)",
+                "## Current Focus (`wiki/me/focus.md`)",
             ]
+            if focus_rows:
+                for fr in focus_rows:
+                    lines.append(f"- [{fr['title']}](wiki/me/focus.md) ({fr['bucket']}: {fr['doc_count']} docs)")
+            else:
+                lines.append("- _(empty)_")
+
+            lines.extend(["", "## Personal Knowledge (`wiki/me/`)"])
             me_pages = [p for p in pages if p["page_type"] == "me"]
             if me_pages:
                 for p in me_pages:
@@ -669,6 +872,7 @@ class StorageCoordinator:
 
             index_path = self.vault_dir / "wiki" / "index.md"
             atomic_write_text(index_path, "\n".join(lines) + "\n")
+            self._maybe_git_commit("wiki(index): rebuild index")
             return index_path
 
     def append_wiki_log(self, event: str, title: str, detail: str = "") -> None:

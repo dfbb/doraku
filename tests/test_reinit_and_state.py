@@ -288,6 +288,12 @@ def test_reinit_preserves_config_cookies_works_viewpoints_skills_and_clears_craw
 
     summary = reinit_workspace(cfg)
     assert isinstance(summary, dict)
+    assert str(summary.get("reinit_tag") or "").startswith("pre-reinit-")
+    assert summary.get("new_commit")
+    assert (cfg.vault_dir / ".git").exists()
+    assert coord.git.has_changes() is False
+    tags = [t["name"] for t in coord.git.list_tags()]
+    assert summary["reinit_tag"] in tags
 
     # Assert preserved
     reloaded_cfg = load_config(cfg.runtime_dir)
@@ -326,6 +332,8 @@ def test_reinit_preserves_config_cookies_works_viewpoints_skills_and_clears_craw
 
         # Assert cleared
         for tbl in (
+            "document_focus_tags",
+            "focus_items",
             "documents",
             "document_versions",
             "doc_blocks",

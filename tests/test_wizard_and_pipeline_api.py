@@ -16,11 +16,13 @@ from doraku.config import DorakuConfig, load_config
 from doraku.ingest.plugins.base import FetchedContent, ItemRef, ListResult, SyncOutcome
 from doraku.ingest.plugins.rss import upsert_rss_entries
 from doraku.llm.cold_start import CurrentFocusOutput, PersonalCoreOutput, SelfMapExtract
+from doraku.llm.focus_classifier import DocFocusMatch, FocusBatchClassifyOutput
 from doraku.llm.proposals import ProposalCheckOutput
 from doraku.llm.rating import RatingOutput
 from doraku.llm.recommend import RecommendItemSignal, RecommendRankOutput
 from doraku.llm.wiki_compiler import DocumentExtractOutput, TopicCompileOutput
 from doraku.storage.markdown import dump_markdown
+from doraku.storage.profile_cards import ProfileCard, save_profile_cards
 
 
 class _FakePiFactory:
@@ -43,6 +45,7 @@ class _FakeLLMRouter:
     def __init__(self, *, fail_rating: bool = False) -> None:
         self.fail_rating = fail_rating
         self.extract_calls: list[str] = []
+        self.focus_tag_calls: list[str] = []
 
     def resolve(self, model_alias: str) -> tuple[str, Any]:
         class _Ep:
@@ -80,6 +83,9 @@ class _FakeLLMRouter:
                 key_facts=["Agent 需要持久化检查点"],
                 summary="讨论 Agent 检查点恢复架构",
             )
+        if schema is FocusBatchClassifyOutput:
+            self.focus_tag_calls.append(prompt)
+            return FocusBatchClassifyOutput(matches=[])
         if schema is TopicCompileOutput:
             return TopicCompileOutput(title="AI Agents", body_md="# AI Agents\n\n- 核心进展。\n")
         if schema is RecommendRankOutput:
@@ -355,6 +361,12 @@ async def test_rss_sources_and_entries_click_fetches_and_ingests_on_demand_idemp
 
             monkeypatch.setattr(app.state.container.rss_plugin, "fetch_item_content", _fake_fetch)
 
+            save_profile_cards(
+                app.state.container.coord,
+                "focus",
+                [ProfileCard(id="foc_test_1", title="Agent 系统工程", bucket="current_focus")],
+            )
+
             # Hold crawl_lock to prove /open does NOT block on bulk crawl_lock!
             async with app.state.container.crawl_lock:
                 r1 = await client.post(f"/api/v1/rss/entries/{target_entry_id}/open", headers=headers)
@@ -369,7 +381,7 @@ async def test_rss_sources_and_entries_click_fetches_and_ingests_on_demand_idemp
             assert d1["source_type"] == "rss"
             assert "durable pipelines" in d1["body"]
             assert len(d1["blocks"]) >= 1
-            assert router.extract_calls  # background extraction ran best-effort despite rating failure
+            assert router.focus_tag_calls  # background focus tagging ran best-effort despite rating failure
 
             with app.state.container.db.connect() as conn:
                 assert conn.execute("SELECT COUNT(*) FROM documents").fetchone()[0] == 1

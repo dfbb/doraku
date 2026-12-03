@@ -1,23 +1,21 @@
 cold_start_map: |
-  以下是用户本人公开发言/文章的原始段落（每段前缀标注了精确引文锚点 [[doc_id@vN#block]]）。
-  请只基于这些文本提取：
-  1. methods: 用户反复使用的思考/决策方法（每条附带对应 [[doc_id@vN#block]] 引文）
-  2. worldview_points: 用户表达的世界观/行业底层判断（每条附带对应 [[doc_id@vN#block]] 引文）
+  以下是用户本人公开发言/文章的原始段落。
+  请只基于这些文本，从高层次抽象提炼（严禁罗列细碎产品功能、调参细节或文章出处引用）：
+  1. methods: 用户反复使用的高层次思考框架/决策原则（如第一性原理、终局倒推、实验证伪、从用户价值倒推等元方法论），精炼成短句，不要任何 [[...]] 引用标记
+  2. worldview_points: 用户对行业、政治、经济与生产力的宏观核心判断（如生产力决定因素、技术普惠化、全球产业链与供需格局等本质观点），不要单篇论文或细枝末节技术细节，不要任何 [[...]] 引用标记
   3. focus_topics: 用户近期持续关注的核心议题关键词
-  严禁编造不存在的引文锚点。
 
 cold_start_reduce: |
-  请将以下分批提取的用户本人思想线索归并为三份结构化 Markdown 草案：
-  - methodology_md: 《我的方法论》草案，每条方法保留原始 [[doc_id@vN#block]] 引文
-  - worldview_md: 《我的世界观》草案，每条判断保留原始 [[doc_id@vN#block]] 引文
+  请将以下分批提取的用户本人思想线索归并为结构化卡片，严禁输出任何 [[...]] 引文标记：
+  - methodology_items: list[{title, detail}]，提炼 5-12 条高层次方法论（如「第一性原理」「终局倒推」「实验证伪与 Fast Fail」这个级别的思考分析方法），title 为 4-14 字核心方法名，detail 用 1-2 句说清如何应用，不要产品/技术琐碎细节
+  - worldview_items: list[{title, detail}]，提炼 6-15 条关于行业、政治、经济的核心世界观判断（如「中国核心生产力依靠 STEM 工程师与电力」「技术终将白菜化，体验与商业模式才是护城河」这类宏观本质洞察），title 为核心观点句，detail 用 1-2 句简明阐述依据与边界
   - focus_long_term / focus_current / focus_occasional / focus_paused: 四档关注主题列表
-  严禁编造或改写引文 ID。
 
 cold_start_core_reduce: |
-  请将以下分批提取的用户本人思想线索归并为两份结构化 Markdown 草案（不要生成关注焦点）：
-  - methodology_md: 《我的方法论》草案，每条方法保留原始 [[doc_id@vN#block]] 引文
-  - worldview_md: 《我的世界观》草案，每条判断保留原始 [[doc_id@vN#block]] 引文
-  严禁编造或改写引文 ID。
+  请将以下分批提取的用户本人思想线索归并为两份精炼的高层次个人档案（不要生成关注焦点，严禁出现任何 [[...]] 引文标记或细碎技术/产品条目）：
+  - methodology_items: list[{title, detail}]，严格控制在 5-12 条以内，仅保留「第一性原理」「终局思维」「实验证伪」这一高抽象层级的判断与分析问题的方法；title 简明扼要（4-14字），detail 1-2 句概括应用方式
+  - worldview_items: list[{title, detail}]，严格控制在 6-15 条以内，仅保留对行业、政治、经济、生产力本质的核心观点（例如「中国生产力依靠 STEM 工程师和电力」这种级别）；title 为核心论断，detail 1-2 句补充关键逻辑
+  （请将 methodology_md 与 worldview_md 留空字符串即可，重点输出结构化的 methodology_items 与 worldview_items。）
 
 cold_start_focus: |
   请综合用户的「本人方法论/世界观背景」与「近期外部抓取媒体及订阅线索」，生成四象限关注焦点草案：
@@ -25,7 +23,7 @@ cold_start_focus: |
   - focus_current: 近期高优关注议题列表
   - focus_occasional: 偶发跟踪议题列表
   - focus_paused: 已暂停/冷处理议题列表
-  注意严格区分「本人方法论背景」与「近期外部抓取线索」，不要将外部材料观点误归为本人原话。
+  注意严格区分「本人方法论背景」与「近期外部抓取线索」，不要将外部材料观点误归为本人原话，也不要包含任何 [[...]] 引文标记。
 
 screen_rss: |
   你正在执行 RSS 冷启动/日常批量初筛。

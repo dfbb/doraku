@@ -289,7 +289,13 @@ export function App() {
                   navigate("wiki");
                 }}
                 onOpenWikiPage={(relPath) => {
-                  setWikiTab("pages");
+                  if (relPath.includes("methodology")) {
+                    setWikiTab("methodology");
+                  } else if (relPath.includes("worldview")) {
+                    setWikiTab("worldview");
+                  } else {
+                    setWikiTab("focus");
+                  }
                   setWikiPageTarget(relPath);
                   navigate("wiki");
                 }}

@@ -104,8 +104,12 @@ async def test_stage_a_synthesizes_only_methodology_and_worldview_from_self_bloc
     wv = parse_markdown_file(drafts["worldview"])
     assert meth.frontmatter["status"] == "draft"
     assert wv.frontmatter["status"] == "draft"
-    assert cite_ref in meth.body
-    assert cite_ref in wv.body
+    assert len(meth.frontmatter.get("items") or []) >= 1
+    assert len(wv.frontmatter.get("items") or []) >= 1
+    assert "[[" not in meth.body
+    assert "[[" not in wv.body
+    assert "从终局倒推研发决策" in meth.body
+    assert "组织演进服从终局约束" in wv.body
 
 
 @pytest.mark.asyncio
@@ -342,8 +346,8 @@ async def test_parallel_wiki_compiler_runs_extraction_and_topics_concurrently(tm
     assert len(r1["updated_topics"]) == 3
     assert router.extract_max_in_flight >= 2
     assert router.compile_max_in_flight >= 2
-    for slug in ("topic_alpha", "topic_beta", "topic_gamma"):
-        assert (coord.vault_dir / "wiki" / "topics" / f"{slug}.md").exists()
+    for rel in r1["updated_topics"]:
+        assert (coord.vault_dir / rel).exists()
 
     calls_before = (router.extract_calls, router.compile_calls)
     r2 = await compile_documents_incrementally(coord, router, doc_ids, max_concurrency=4)
@@ -417,22 +421,29 @@ async def test_stage_a_repairs_unresolved_block_anchor_and_drops_bogus_doc_citat
     assert len(self_block_ids) >= 2
     last_self_block = self_block_ids[-1]
 
+    safe_meth, _ = coord.sanitize_citations(f"# 我的方法论\n\n核心方法论依据 [[{res.doc_id}@v1#p91]]。\n")
+    safe_wv, _ = coord.sanitize_citations("# 我的世界观\n\n判断依据（[[doc_nonexistent@v1#p01]]）。\n")
+    assert f"[[{res.doc_id}@v1#{last_self_block}]]" in safe_meth
+    assert "#p91" not in safe_meth
+    assert "doc_nonexistent" not in safe_wv
+    assert coord.validate_citations(safe_meth) == [f"{res.doc_id}@v1#{last_self_block}"]
+    assert coord.validate_citations(safe_wv) == []
+
     class HallucinatingAnchorRouter:
         async def complete_json(self, prompt: str, schema_model: Any, **kwargs: Any) -> Any:
             if schema_model is SelfMapExtract:
                 return SelfMapExtract(methods=["长期原则"], worldview_points=["技术演进"], focus_topics=[])
             if schema_model is PersonalCoreOutput:
                 return PersonalCoreOutput(
-                    methodology_md=f"# 我的方法论\n\n核心方法论依据 [[{res.doc_id}@v1#p91]]。\n",
-                    worldview_md="# 我的世界观\n\n判断依据（[[doc_nonexistent@v1#p01]]）。\n",
+                    methodology_md=f"# 我的方法论\n\n- 核心方法论依据 [[{res.doc_id}@v1#p91]]。\n",
+                    worldview_md="# 我的世界观\n\n- 判断依据（[[doc_nonexistent@v1#p01]]）。\n",
                 )
             raise AssertionError(f"Unexpected schema {schema_model}")
 
     drafts = await synthesize_personal_core_drafts(coord, HallucinatingAnchorRouter())  # type: ignore[arg-type]
     meth_body = parse_markdown_file(drafts["methodology"]).body
     wv_body = parse_markdown_file(drafts["worldview"]).body
-    assert f"[[{res.doc_id}@v1#{last_self_block}]]" in meth_body
-    assert "#p91" not in meth_body
-    assert "doc_nonexistent" not in wv_body
-    assert coord.validate_citations(meth_body) == [f"{res.doc_id}@v1#{last_self_block}"]
-    assert coord.validate_citations(wv_body) == []
+    assert "[[" not in meth_body
+    assert "[[" not in wv_body
+    assert "核心方法论依据" in meth_body
+    assert "判断依据" in wv_body
