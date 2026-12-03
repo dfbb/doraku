@@ -13,6 +13,20 @@ cold_start_reduce: |
   - focus_long_term / focus_current / focus_occasional / focus_paused: 四档关注主题列表
   严禁编造或改写引文 ID。
 
+cold_start_core_reduce: |
+  请将以下分批提取的用户本人思想线索归并为两份结构化 Markdown 草案（不要生成关注焦点）：
+  - methodology_md: 《我的方法论》草案，每条方法保留原始 [[doc_id@vN#block]] 引文
+  - worldview_md: 《我的世界观》草案，每条判断保留原始 [[doc_id@vN#block]] 引文
+  严禁编造或改写引文 ID。
+
+cold_start_focus: |
+  请综合用户的「本人方法论/世界观背景」与「近期外部抓取媒体及订阅线索」，生成四象限关注焦点草案：
+  - focus_long_term: 长期核心关注议题列表
+  - focus_current: 近期高优关注议题列表
+  - focus_occasional: 偶发跟踪议题列表
+  - focus_paused: 已暂停/冷处理议题列表
+  注意严格区分「本人方法论背景」与「近期外部抓取线索」，不要将外部材料观点误归为本人原话。
+
 screen_rss: |
   你正在执行 RSS 冷启动/日常批量初筛。
   用户当前关注焦点：
