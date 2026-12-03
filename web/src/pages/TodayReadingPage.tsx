@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { apiClient } from "../api/client";
 import { MarkdownView, resolveSafeHref } from "../components/MarkdownView";
 
@@ -69,6 +69,38 @@ interface TodayReadingPageProps {
   onOpenWikiPage?: (relPath: string) => void;
 }
 
+interface RssSourceOption {
+  id: string;
+  name: string;
+  entry_count: number;
+}
+
+interface RssEntryItem {
+  id: string;
+  source_id: string;
+  source_name: string;
+  external_id: string;
+  title: string;
+  url: string;
+  canonical_url: string;
+  author: string;
+  published_at: string | null;
+  summary: string;
+  ingested_doc_id: string | null;
+  status: string;
+  discovered_at: string;
+  updated_at: string;
+}
+
+interface RssEntriesResponse {
+  total: number;
+  limit: number;
+  offset: number;
+  items: RssEntryItem[];
+}
+
+type ReadingSubTab = "feed" | "rss";
+
 const STANCES = [
   ["unmarked", "未表态"],
   ["agree", "赞同"],
@@ -92,6 +124,17 @@ export function TodayReadingPage({
   const [reviewActual, setReviewActual] = useState("");
   const [reviewAnalysis, setReviewAnalysis] = useState("");
   const [notice, setNotice] = useState("");
+  const [subTab, setSubTab] = useState<ReadingSubTab>("feed");
+  const [rssSources, setRssSources] = useState<RssSourceOption[]>([]);
+  const [rssEntries, setRssEntries] = useState<RssEntryItem[]>([]);
+  const [rssFilteredTotal, setRssFilteredTotal] = useState(0);
+  const [rssAllTotal, setRssAllTotal] = useState(0);
+  const [rssSourceFilter, setRssSourceFilter] = useState("");
+  const [rssQuery, setRssQuery] = useState("");
+  const [rssLoading, setRssLoading] = useState(false);
+  const [rssError, setRssError] = useState("");
+  const [openingEntryId, setOpeningEntryId] = useState<string | null>(null);
+  const rssFilterInitRef = useRef(true);
 
   async function loadFeed() {
     const [f, preds] = await Promise.all([
@@ -102,6 +145,37 @@ export function TodayReadingPage({
     setDuePredictions(preds);
   }
 
+  async function loadRssSources() {
+    try {
+      const resp = await apiClient.get<{ total: number; items: RssSourceOption[] }>(
+        "/api/v1/onboarding/rss-sources",
+      );
+      setRssSources(resp.items ?? []);
+    } catch {
+      // Non-fatal if rss-sources list fails
+    }
+  }
+
+  async function loadRssEntries(sourceId = rssSourceFilter, queryText = rssQuery) {
+    setRssLoading(true);
+    setRssError("");
+    try {
+      const params = new URLSearchParams({ limit: "100", offset: "0" });
+      if (sourceId.trim()) params.set("source_id", sourceId.trim());
+      if (queryText.trim()) params.set("q", queryText.trim());
+      const resp = await apiClient.get<RssEntriesResponse>(`/api/v1/rss/entries?${params.toString()}`);
+      setRssEntries(resp.items ?? []);
+      setRssFilteredTotal(resp.total ?? 0);
+      if (!sourceId.trim() && !queryText.trim()) {
+        setRssAllTotal(resp.total ?? 0);
+      }
+    } catch (err) {
+      setRssError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRssLoading(false);
+    }
+  }
+
   async function openDoc(docId: string, anchor = "") {
     const detail = await apiClient.get<DocumentDetail>(`/api/v1/documents/${docId}`);
     setActiveDoc(detail);
@@ -110,7 +184,20 @@ export function TodayReadingPage({
 
   useEffect(() => {
     void loadFeed();
+    void loadRssSources();
+    void loadRssEntries("", "");
   }, []);
+
+  useEffect(() => {
+    if (rssFilterInitRef.current) {
+      rssFilterInitRef.current = false;
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      void loadRssEntries(rssSourceFilter, rssQuery);
+    }, 200);
+    return () => window.clearTimeout(timer);
+  }, [rssSourceFilter, rssQuery]);
 
   useEffect(() => {
     if (initialDocId) {
@@ -156,6 +243,32 @@ export function TodayReadingPage({
     setNotice(`已触发今日推荐刷新任务（${res.job_id}）`);
   }
 
+  async function handleOpenRssEntry(entry: RssEntryItem) {
+    if (openingEntryId === entry.id) return;
+    setOpeningEntryId(entry.id);
+    setRssError("");
+    setNotice("");
+    try {
+      const detail = await apiClient.post<DocumentDetail>(
+        `/api/v1/rss/entries/${encodeURIComponent(entry.id)}/open`,
+      );
+      setRssEntries((prev) =>
+        prev.map((it) =>
+          it.id === entry.id ? { ...it, status: "ingested", ingested_doc_id: detail.id } : it,
+        ),
+      );
+      setActiveDoc(detail);
+      setHighlightAnchor("");
+      setNotice(`已按需抓取并入库：《${detail.title}》`);
+      void loadFeed();
+      void loadRssEntries(rssSourceFilter, rssQuery);
+    } catch (err) {
+      setRssError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setOpeningEntryId(null);
+    }
+  }
+
   async function handleSubmitPredictionReview(predId: string) {
     await apiClient.post(`/api/v1/predictions/${predId}/review`, {
       outcome: reviewOutcome,
@@ -169,12 +282,57 @@ export function TodayReadingPage({
     void loadFeed();
   }
 
+  const distinctSourceOptions = rssSources.length > 0
+    ? rssSources.map((s) => ({ id: s.id, label: `${s.name} (${s.entry_count})` }))
+    : Array.from(
+        new Map(
+          rssEntries.map((e) => [e.source_id, e.source_name || e.source_id]),
+        ).entries(),
+      ).map(([id, name]) => ({ id, label: name }));
+
   return (
     <div className="workspace">
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", marginBottom: "16px" }}>
-        <h1 className="page-title" style={{ margin: 0 }}>
-          今日阅读
-        </h1>
+      <div
+        style={{
+          display: "flex",
+          justifyContent: "space-between",
+          alignItems: "center",
+          flexWrap: "wrap",
+          gap: "12px",
+          marginBottom: "16px",
+        }}
+      >
+        <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: "16px" }}>
+          <h1 className="page-title" style={{ margin: 0 }}>
+            今日阅读
+          </h1>
+          <div className="segmented" role="tablist" aria-label="阅读视图切换">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={subTab === "feed"}
+              aria-pressed={subTab === "feed"}
+              onClick={() => {
+                setSubTab("feed");
+                setActiveDoc(null);
+              }}
+            >
+              已入库推荐
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={subTab === "rss"}
+              aria-pressed={subTab === "rss"}
+              onClick={() => {
+                setSubTab("rss");
+                setActiveDoc(null);
+              }}
+            >
+              RSS 标题流 ({rssAllTotal})
+            </button>
+          </div>
+        </div>
         <button type="button" className="btn-primary" onClick={() => void handleRefresh()}>
           刷新今日推荐
         </button>
@@ -191,7 +349,7 @@ export function TodayReadingPage({
                   {activeDoc.title}
                 </h2>
                 <button type="button" className="btn-subtle" onClick={() => setActiveDoc(null)}>
-                  返回推荐列表
+                  {subTab === "rss" ? "返回 RSS 标题流" : "返回推荐列表"}
                 </button>
               </div>
               <div className="meta-line">
@@ -226,26 +384,114 @@ export function TodayReadingPage({
                 </div>
               )}
               <div style={{ borderTop: "1px solid var(--border-hairline)", paddingTop: "12px" }}>
-                {activeDoc.blocks.map((blk) => {
-                  const matched =
-                    highlightAnchor === blk.block_id ||
-                    (highlightAnchor.startsWith("t=") && blk.timestamp === highlightAnchor.slice(2));
-                  return (
-                    <div key={blk.block_id} className="anchor-block" data-highlighted={matched}>
-                      <div className="meta-line tabular" style={{ marginBottom: "2px" }}>
-                        <span>#{blk.block_id}</span>
-                        {blk.speaker_name && (
-                          <span>
-                            {blk.speaker_name}（{blk.speaker_role}）
-                          </span>
-                        )}
-                        {blk.timestamp && <span>{blk.timestamp}</span>}
+                {activeDoc.blocks.length === 0 ? (
+                  <MarkdownView content={activeDoc.body} />
+                ) : (
+                  activeDoc.blocks.map((blk) => {
+                    const matched =
+                      highlightAnchor === blk.block_id ||
+                      (highlightAnchor.startsWith("t=") && blk.timestamp === highlightAnchor.slice(2));
+                    return (
+                      <div key={blk.block_id} className="anchor-block" data-highlighted={matched}>
+                        <div className="meta-line tabular" style={{ marginBottom: "2px" }}>
+                          <span>#{blk.block_id}</span>
+                          {blk.speaker_name && (
+                            <span>
+                              {blk.speaker_name}（{blk.speaker_role}）
+                            </span>
+                          )}
+                          {blk.timestamp && <span>{blk.timestamp}</span>}
+                        </div>
+                        <MarkdownView content={blk.text || blk.snippet} />
                       </div>
-                      <MarkdownView content={blk.text || blk.snippet} />
-                    </div>
-                  );
-                })}
+                    );
+                  })
+                )}
               </div>
+            </div>
+          ) : subTab === "rss" ? (
+            <div>
+              <div className="rss-toolbar">
+                <select
+                  className="select"
+                  aria-label="按 RSS 源筛选"
+                  value={rssSourceFilter}
+                  onChange={(e) => setRssSourceFilter(e.target.value)}
+                >
+                  <option value="">全部 RSS 源</option>
+                  {distinctSourceOptions.map((src) => (
+                    <option key={src.id} value={src.id}>
+                      {src.label}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  className="input"
+                  aria-label="搜索 RSS 标题或摘要"
+                  placeholder="搜索 RSS 标题、摘要或作者…"
+                  value={rssQuery}
+                  onChange={(e) => setRssQuery(e.target.value)}
+                />
+                <span className="badge-pill tabular">
+                  {rssLoading ? "加载中…" : `共 ${rssFilteredTotal} 条`}
+                </span>
+              </div>
+
+              {rssError && <div className="notice-banner" data-tone="err">{rssError}</div>}
+
+              {rssEntries.length === 0 ? (
+                <p className="prose">
+                  {rssLoading
+                    ? "正在加载 RSS 标题流…"
+                    : "暂无匹配的 RSS 候选标题。请先在「导入与引导」上传 OPML 并启动抓取。"}
+                </p>
+              ) : (
+                <div>
+                  {rssEntries.map((entry) => {
+                    const isIngested = entry.status === "ingested" && Boolean(entry.ingested_doc_id);
+                    const isOpening = openingEntryId === entry.id;
+                    const safeOriginUrl = entry.url ? resolveSafeHref(entry.url) : null;
+                    return (
+                      <article key={entry.id} className="rss-entry-row">
+                        <div className="rss-entry-head">
+                          <button
+                            type="button"
+                            className="rss-entry-btn"
+                            disabled={isOpening}
+                            onClick={() => void handleOpenRssEntry(entry)}
+                          >
+                            {isOpening ? `正在抓取全文：${entry.title}` : entry.title}
+                          </button>
+                          <span
+                            className="badge-pill"
+                            data-tone={isOpening ? "warn" : isIngested ? "ok" : "accent"}
+                          >
+                            {isOpening ? "抓取全文中…" : isIngested ? "已入库" : "点击抓全文入库"}
+                          </span>
+                        </div>
+                        <div className="meta-line tabular">
+                          <span>来源：{entry.source_name || entry.source_id}</span>
+                          {entry.author && <span>作者：{entry.author}</span>}
+                          {(entry.published_at || entry.discovered_at) && (
+                            <span>{(entry.published_at || entry.discovered_at).slice(0, 10)}</span>
+                          )}
+                          {safeOriginUrl && (
+                            <a
+                              href={safeOriginUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="link-action"
+                            >
+                              原链接
+                            </a>
+                          )}
+                        </div>
+                        {entry.summary && <p className="prose" style={{ marginBottom: 0 }}>{entry.summary}</p>}
+                      </article>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           ) : !feed || feed.items.length === 0 ? (
             <p className="prose">今日尚无推荐条目。请先前往「导入与引导」导入个人文稿与 OPML 订阅源。</p>

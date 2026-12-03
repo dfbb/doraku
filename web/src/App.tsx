@@ -12,6 +12,7 @@ import {
   type WizardStatusResponse,
 } from "./components/OnboardingWizardFlow";
 import { OnboardingPage } from "./pages/OnboardingPage";
+import { ProgressPage } from "./pages/ProgressPage";
 import { StudioPage } from "./pages/StudioPage";
 import { TodayReadingPage } from "./pages/TodayReadingPage";
 import { WikiWorkspacePage } from "./pages/WikiWorkspacePage";
@@ -129,6 +130,7 @@ export function App() {
                   ["wiki", "我的 Wiki"],
                   ["studio", "讨论与创作"],
                   ["onboarding", "导入与引导"],
+                  ["progress", "运行进度"],
                 ] as const
               ).map(([key, label]) => (
                 <button
@@ -212,25 +214,10 @@ export function App() {
               />
             )}
             {route === "progress" && (
-              <section className="workspace">
-                <div className="surface" style={{ maxWidth: "760px", margin: "0 auto" }}>
-                  <h1 className="page-title">后台抓取与 Wiki 编译已启动</h1>
-                  <p className="prose">
-                    双泳道流水线正在后台串行抓取选定渠道并 4 路并行编译主题 Wiki 与当前关注档案。
-                  </p>
-                  <div style={{ display: "flex", gap: "10px", flexWrap: "wrap", marginTop: "14px" }}>
-                    <button type="button" className="btn-primary" onClick={() => setDrawerOpen(true)}>
-                      查看实时任务与日志
-                    </button>
-                    <button type="button" className="btn-subtle" onClick={() => navigate("reading")}>
-                      前往今日阅读
-                    </button>
-                    <button type="button" className="btn-subtle" onClick={() => navigate("onboarding")}>
-                      返回导入与引导
-                    </button>
-                  </div>
-                </div>
-              </section>
+              <ProgressPage
+                onNavigateOnboarding={() => navigate("onboarding")}
+                onNavigateReading={() => navigate("reading")}
+              />
             )}
           </>
         )}

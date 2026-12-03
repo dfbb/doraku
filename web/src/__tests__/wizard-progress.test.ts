@@ -7,6 +7,7 @@ import {
   parseOwnerNamesInput,
   resolvePipelineSourcesFromPlugins,
 } from "../components/OnboardingWizardFlow";
+import { computeBarSegments, filterCheckpoints } from "../pages/ProgressPage";
 
 describe("Wizard routing and progress helpers", () => {
   it("parses /progress deep link as progress route", () => {
@@ -55,5 +56,30 @@ describe("Wizard routing and progress helpers", () => {
       formatCookieBadge({ platform: "x", valid_count: 0, expired_count: 2, has_auth: false }),
     ).toEqual({ text: "已过期（2 条）", tone: "warn" });
     expect(formatCookieBadge(undefined)).toEqual({ text: "未登录", tone: "warn" });
+  });
+});
+
+describe("computeBarSegments", () => {
+  it("computes clamped percentages for horizontal crawl/compile bars", () => {
+    expect(computeBarSegments(0, 0, 0)).toEqual({ donePct: 0, failedPct: 0, pctLabel: 0 });
+    expect(computeBarSegments(6, 2, 10)).toEqual({ donePct: 60, failedPct: 20, pctLabel: 80 });
+    expect(computeBarSegments(12, 1, 10)).toEqual({ donePct: 100, failedPct: 0, pctLabel: 100 });
+    expect(computeBarSegments(-3, 2, 10)).toEqual({ donePct: 0, failedPct: 20, pctLabel: 20 });
+    expect(computeBarSegments(7, 5, 10)).toEqual({ donePct: 70, failedPct: 30, pctLabel: 100 });
+  });
+
+  it("filters checkpoints by status group and lane", () => {
+    const items = [
+      { lane: "crawl", stage: "crawl_item", item_key: "a", source_id: "x", status: "failed", title: "A", error_msg: "err", retry_count: 1, updated_at: "" },
+      { lane: "compile", stage: "rate", item_key: "b", source_id: "x", status: "running", title: "B", error_msg: "", retry_count: 0, updated_at: "" },
+      { lane: "compile", stage: "extract", item_key: "c", source_id: "x", status: "pending", title: "C", error_msg: "", retry_count: 0, updated_at: "" },
+      { lane: "import", stage: "import_personal", item_key: "d", source_id: "personal", status: "done", title: "D", error_msg: "", retry_count: 0, updated_at: "" },
+      { lane: "draft", stage: "draft_focus", item_key: "e", source_id: "", status: "skipped", title: "E", error_msg: "", retry_count: 0, updated_at: "" },
+    ];
+    expect(filterCheckpoints(items, "all", "all")).toHaveLength(5);
+    expect(filterCheckpoints(items, "failed", "all").map((x) => x.item_key)).toEqual(["a"]);
+    expect(filterCheckpoints(items, "active", "all").map((x) => x.item_key)).toEqual(["b", "c"]);
+    expect(filterCheckpoints(items, "done", "all").map((x) => x.item_key)).toEqual(["d", "e"]);
+    expect(filterCheckpoints(items, "active", "compile").map((x) => x.item_key)).toEqual(["b", "c"]);
   });
 });
