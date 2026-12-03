@@ -30,15 +30,61 @@ class FeedFeedbackBody(BaseModel):
     note: str = ""
 
 
+def _derive_fallback_topic(collector_note: str, channel: str) -> str:
+    note = (collector_note or "").strip()
+    if note.lower().startswith("zhihu collection:"):
+        coll = note.split(":", 1)[1].strip()
+        if coll:
+            return coll
+    if note == "Weibo favorite & like":
+        return "微博收藏与点赞"
+    if note == "Weibo like":
+        return "微博点赞"
+    if note == "Weibo favorite":
+        return "微博收藏"
+    if note.lower().startswith("x bookmark & like"):
+        return "X 收藏与喜欢"
+    if note.lower().startswith("x like"):
+        return "X 喜欢"
+    if note.lower().startswith("x bookmark"):
+        return "X 收藏"
+    if note.lower().startswith("youtube playlist:"):
+        pl = note.split(":", 1)[1].strip()
+        if pl:
+            return pl
+    if channel and channel != "bookmark":
+        return "待归类"
+    return "待归类"
+
+
+def _normalize_source_fields(item: dict[str, Any], *, is_fallback: bool) -> dict[str, Any]:
+    channel = str(item.get("channel") or "").strip()
+    raw_type = str(item.get("source_type") or "").strip()
+    resolved_channel = channel or raw_type
+    item["channel"] = resolved_channel
+    if raw_type == "bookmark" and resolved_channel and resolved_channel != "bookmark":
+        item["source_type"] = resolved_channel
+    note = str(item.pop("collector_note", "") or "")
+    if is_fallback:
+        item["topic"] = _derive_fallback_topic(note, resolved_channel)
+    return item
+
+
 @router.get("/feed/today")
 async def get_today_feed(c: DorakuContainer = Depends(get_container)) -> dict[str, Any]:
     today = local_today(c.cfg.timezone).isoformat()
     with c.db.connect() as conn:
+        is_fallback = False
         rows = conn.execute(
             """
             SELECT dr.rank_order, dr.topic_key AS topic, dr.reason AS why_read_today, dr.score,
                    d.id AS doc_id, d.title, d.source_type, d.author, d.published_at, d.rel_path,
-                   d.evidence_cluster_id,
+                   d.canonical_url, d.evidence_cluster_id,
+                   COALESCE(
+                       NULLIF((SELECT disc.channel FROM discoveries disc WHERE disc.doc_id = d.id ORDER BY disc.id ASC LIMIT 1), ''),
+                       d.source_type
+                   ) AS channel,
+                   (SELECT disc.collector_note FROM discoveries disc WHERE disc.doc_id = d.id ORDER BY disc.id ASC LIMIT 1) AS collector_note,
                    COALESCE(r.display_score, r.auto_score, 3) AS display_score,
                    r.auto_score, r.manual_score, COALESCE(r.stance, 'unmarked') AS stance
             FROM daily_recommendations dr
@@ -50,6 +96,7 @@ async def get_today_feed(c: DorakuContainer = Depends(get_container)) -> dict[st
             (today,),
         ).fetchall()
         if not rows:
+            is_fallback = True
             # Fallback to recent rated/unrated non-self docs if today's batch hasn't run yet
             rows = conn.execute(
                 """
@@ -57,7 +104,12 @@ async def get_today_feed(c: DorakuContainer = Depends(get_container)) -> dict[st
                        COALESCE(r.auto_reason, '新收录材料') AS why_read_today,
                        0.0 AS score,
                        d.id AS doc_id, d.title, d.source_type, d.author, d.published_at, d.rel_path,
-                       d.evidence_cluster_id,
+                       d.canonical_url, d.evidence_cluster_id,
+                       COALESCE(
+                           NULLIF((SELECT disc.channel FROM discoveries disc WHERE disc.doc_id = d.id ORDER BY disc.id ASC LIMIT 1), ''),
+                           d.source_type
+                       ) AS channel,
+                       (SELECT disc.collector_note FROM discoveries disc WHERE disc.doc_id = d.id ORDER BY disc.id ASC LIMIT 1) AS collector_note,
                        COALESCE(r.display_score, r.auto_score, 3) AS display_score,
                        r.auto_score, r.manual_score, COALESCE(r.stance, 'unmarked') AS stance
                 FROM documents d
@@ -68,7 +120,7 @@ async def get_today_feed(c: DorakuContainer = Depends(get_container)) -> dict[st
                 """
             ).fetchall()
 
-        items = [dict(r) for r in rows]
+        items = [_normalize_source_fields(dict(r), is_fallback=is_fallback) for r in rows]
         cluster_ids = {str(it["evidence_cluster_id"]) for it in items if it.get("evidence_cluster_id")}
         cluster_map: dict[str, list[dict[str, Any]]] = {}
         if cluster_ids:

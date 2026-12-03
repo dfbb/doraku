@@ -48,7 +48,12 @@ async def upload_file_endpoint(
     with tempfile.TemporaryDirectory() as td:
         tmp_path = Path(td) / Path(filename).name
         tmp_path.write_bytes(raw_bytes)
-        if is_self or import_as_skill or source_type.startswith("personal_"):
+        ext = Path(filename).suffix.lower()
+        is_binary_or_rich = ext in {
+            ".pdf", ".epub", ".srt", ".vtt",
+            ".mp3", ".m4a", ".wav", ".ogg", ".flac", ".mp4", ".mov", ".mkv", ".webm",
+        }
+        if (is_self or import_as_skill or source_type.startswith("personal_")) and not is_binary_or_rich:
             res = import_personal_file(
                 c.coord,
                 tmp_path,
@@ -57,13 +62,15 @@ async def upload_file_endpoint(
                 import_as_skill=import_as_skill,
             )
         else:
+            effective_self = is_self or import_as_skill or source_type.startswith("personal_")
+            resolved_author = author or (c.cfg.owner_names[0] if (effective_self and c.cfg.owner_names) else "")
             res = import_uploaded_file(
                 c.coord,
                 tmp_path,
                 filename=filename,
-                author=author,
+                author=resolved_author,
                 source_type=source_type,
-                is_self=is_self,
+                is_self=effective_self,
             )
     return {
         "doc_id": res.doc_id,

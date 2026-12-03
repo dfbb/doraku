@@ -157,6 +157,12 @@ def import_personal_file(
 
     if resolved_type == "personal_interview":
         blocks = parse_interview_blocks(text, owner_names=owner_names)
+        if blocks and all(b.speaker_name is None for b in blocks):
+            default_owner = owner_names[0] if owner_names else ""
+            for blk in blocks:
+                if blk.speaker_role != "quoted":
+                    blk.speaker_role = "self"
+                    blk.speaker_name = default_owner or None
     else:
         blocks = index_markdown_blocks(text)
         default_owner = owner_names[0] if owner_names else ""

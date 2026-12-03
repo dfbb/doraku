@@ -181,6 +181,12 @@ def import_uploaded_file(
         blocks = index_markdown_blocks(body)
         resolved_type = source_type
 
+    if is_self:
+        for blk in blocks:
+            blk.speaker_role = "self"
+            if author:
+                blk.speaker_name = author
+
     return ingest_document(
         coord,
         title=title,

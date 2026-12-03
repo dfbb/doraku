@@ -11,17 +11,23 @@ from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 import httpx
 import trafilatura
 from bs4 import BeautifulSoup
-from markdownify import markdownify as html_to_md
 
 from doraku.daemon.jobs import JobContext, JobPhase
 from doraku.ingest.cookies import CookieStore
-from doraku.ingest.dedup import ingest_document
+from doraku.ingest.dedup import canonicalize_url, ingest_document
 from doraku.ingest.files import _parse_subtitles
+from doraku.ingest.media import (
+    clean_html_to_markdown,
+    format_markdown,
+    localize_markdown_images,
+    render_zhihu_pin_content,
+    unwrap_redirect_url,
+)
 from doraku.ingest.plugins.base import (
     AgentReachAdapter,
     FetchedContent,
@@ -35,6 +41,7 @@ from doraku.observability.logger import StructuredLogger
 from doraku.plugins.registry import PluginRegistry
 from doraku.storage.coordinator import StorageCoordinator
 from doraku.storage.db import Database
+from doraku.storage.markdown import new_id
 
 _USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
@@ -91,12 +98,7 @@ def _safe_json_dict(resp: httpx.Response) -> dict[str, Any] | None:
 
 
 def _clean_html(raw_html: str) -> str:
-    if not raw_html:
-        return ""
-    md = html_to_md(raw_html, heading_style="ATX").strip()
-    if md:
-        return md
-    return BeautifulSoup(raw_html, "html.parser").get_text("\n", strip=True)
+    return clean_html_to_markdown(raw_html)
 
 
 def _ensure_source_row(db: Database, source_id: str, plugin_id: str, display_name: str) -> None:
@@ -356,17 +358,38 @@ class ZhihuBookmarkPlugin(BookmarkSourcePlugin):
                         if bucket_first is None:
                             bucket_first = ext_id
                         question = content.get("question") or {}
-                        title = str(content.get("title") or question.get("title") or f"Zhihu {ctype} {obj_id}")
+                        raw_content = content.get("content")
+                        markdown_body = ""
+                        html_body = ""
+                        if ctype == "pin" or isinstance(raw_content, list):
+                            pin_title, markdown_body = render_zhihu_pin_content(
+                                raw_content,
+                                content_html=str(content.get("content_html") or content.get("excerpt") or ""),
+                            )
+                            title = str(
+                                content.get("title")
+                                or question.get("title")
+                                or pin_title
+                                or content.get("excerpt_title")
+                                or f"Zhihu {ctype} {obj_id}"
+                            ).strip()
+                            summary_text = markdown_body[:400]
+                        else:
+                            title = str(content.get("title") or question.get("title") or f"Zhihu {ctype} {obj_id}").strip()
+                            html_body = str(raw_content or content.get("excerpt") or "")
+                            summary_text = _clean_html(html_body)[:400]
                         url = str(content.get("url") or "")
                         if url.startswith("https://api.zhihu.com/") or not url:
                             if ctype == "answer" and question.get("id"):
                                 url = f"https://www.zhihu.com/question/{question['id']}/answer/{obj_id}"
                             elif ctype == "article":
                                 url = f"https://zhuanlan.zhihu.com/p/{obj_id}"
+                            elif ctype == "pin":
+                                url = f"https://www.zhihu.com/pin/{obj_id}"
                             else:
                                 url = f"https://www.zhihu.com/answer/{obj_id}"
+                        url = unwrap_redirect_url(url)
                         author = str((content.get("author") or {}).get("name") or "")
-                        html_body = str(content.get("content") or content.get("excerpt") or "")
                         items.append(
                             ItemRef(
                                 external_id=ext_id,
@@ -379,7 +402,7 @@ class ZhihuBookmarkPlugin(BookmarkSourcePlugin):
                                     or content.get("created")
                                     or entry.get("created")
                                 ),
-                                summary=_clean_html(html_body)[:400],
+                                summary=summary_text,
                                 author=author,
                                 metadata={
                                     "content_type": ctype,
@@ -387,6 +410,7 @@ class ZhihuBookmarkPlugin(BookmarkSourcePlugin):
                                     "collection_id": cid,
                                     "collection_title": ctitle,
                                     "html_body": html_body,
+                                    "markdown_body": markdown_body,
                                     "collector_note": f"Zhihu collection: {ctitle}",
                                 },
                             )
@@ -412,7 +436,8 @@ class ZhihuBookmarkPlugin(BookmarkSourcePlugin):
         return ListResult(outcome=outcome, items=items, next_cursor=encoded_next, errors=coll_errors)
 
     async def fetch_item_content(self, item: ItemRef) -> FetchedContent:
-        body_md = _clean_html(str(item.metadata.get("html_body") or "")) or item.summary or item.title
+        pre_md = str(item.metadata.get("markdown_body") or "").strip()
+        body_md = pre_md or _clean_html(str(item.metadata.get("html_body") or "")) or item.summary or item.title
         comments_md: list[str] = []
         ctype = str(item.metadata.get("content_type") or "answer")
         obj_id = str(item.metadata.get("object_id") or "")
@@ -426,7 +451,8 @@ class ZhihuBookmarkPlugin(BookmarkSourcePlugin):
                         params={"limit": 5, "offset": 0, "order": "normal"},
                     )
                     if resp.status_code == 200:
-                        for c in (resp.json() or {}).get("data") or []:
+                        comments_payload = _safe_json_dict(resp) or {}
+                        for c in comments_payload.get("data") or []:
                             who = str(((c.get("author") or {}).get("member") or {}).get("name") or "anonymous")
                             ctext = _clean_html(str(c.get("content") or ""))
                             if ctext:
@@ -435,21 +461,192 @@ class ZhihuBookmarkPlugin(BookmarkSourcePlugin):
                 pass
         full_body = f"# {item.title}\n\n{body_md}\n"
         if comments_md:
-            full_body += "\n## Top Comments\n\n" + "\n".join(comments_md) + "\n"
+            full_body += "\n## 精选评论\n\n" + "\n".join(comments_md) + "\n"
+        full_body = format_markdown(full_body) + "\n"
         return FetchedContent(
             outcome=SyncOutcome.SUCCESS,
             title=item.title,
             body=full_body,
-            canonical_url=item.url,
+            canonical_url=unwrap_redirect_url(item.url),
             author=item.author,
             published_at=item.published_at,
             metadata={"collector_note": item.metadata.get("collector_note", "")},
         )
 
 
+def _expand_tco_urls(text: str, entities: dict[str, Any] | None) -> str:
+    if not text or not isinstance(entities, dict):
+        return text
+    out = text
+    for u in entities.get("urls") or []:
+        if not isinstance(u, dict):
+            continue
+        short = str(u.get("url") or "")
+        expanded = str(u.get("expanded_url") or "")
+        if short and expanded:
+            out = out.replace(short, expanded)
+    return out
+
+
+def _extract_x_user_handle(tweet_result: dict[str, Any]) -> str:
+    ur = (((tweet_result.get("core") or {}).get("user_results") or {}).get("result") or {})
+    if not isinstance(ur, dict):
+        return "i"
+    handle = str((ur.get("core") or {}).get("screen_name") or (ur.get("legacy") or {}).get("screen_name") or "").strip()
+    return handle or "i"
+
+
+def _extract_x_tweet_body(tweet_result: dict[str, Any]) -> tuple[str, str]:
+    """Return (title, full_body) supporting X Articles, long note_tweets, and regular tweets."""
+    legacy = tweet_result.get("legacy") or {}
+    art = (((tweet_result.get("article") or {}).get("article_results") or {}).get("result") or {})
+    if isinstance(art, dict) and (art.get("plain_text") or art.get("title")):
+        art_title = str(art.get("title") or "").strip()
+        art_body = str(art.get("plain_text") or art.get("preview_text") or "").strip()
+        if art_body:
+            return art_title or art_body.splitlines()[0][:80], art_body
+    note_text = str(
+        (((tweet_result.get("note_tweet") or {}).get("note_tweet_results") or {}).get("result") or {}).get("text") or ""
+    ).strip()
+    if note_text:
+        return note_text.splitlines()[0][:80], note_text
+    raw_text = str(legacy.get("full_text") or "").strip()
+    expanded = _expand_tco_urls(raw_text, legacy.get("entities"))
+    return (expanded.splitlines()[0][:80] if expanded else ""), expanded
+
+
+def _extract_x_graphql_op_from_js(js_text: str, op_name: str) -> tuple[str, list[str]] | None:
+    m = re.search(
+        rf'queryId:"([A-Za-z0-9_-]+)",operationName:"{re.escape(op_name)}"'
+        r'(?:,operationType:"query",metadata:\{featureSwitches:\[(.*?)\])?',
+        js_text,
+    )
+    if not m:
+        return None
+    features = re.findall(r'"([^"]+)"', m.group(2) or "")
+    return m.group(1), features
+
+
+def _parse_x_timeline_entries(
+    instructions: list[dict[str, Any]],
+    *,
+    prev_id: str | None,
+    collector_note_prefix: str,
+) -> tuple[list[ItemRef], str | None]:
+    out: list[ItemRef] = []
+    first_id: str | None = None
+    for instr in instructions:
+        if not isinstance(instr, dict):
+            continue
+        for entry in instr.get("entries") or []:
+            if not isinstance(entry, dict):
+                continue
+            result = (
+                (((entry.get("content") or {}).get("itemContent") or {}).get("tweet_results") or {}).get("result") or {}
+            )
+            if not isinstance(result, dict):
+                continue
+            if result.get("__typename") == "TweetWithVisibilityResults":
+                result = result.get("tweet") or {}
+            rest_id = str(result.get("rest_id") or "")
+            if not rest_id:
+                continue
+            title, full_text = _extract_x_tweet_body(result)
+            if not full_text:
+                continue
+            ext_id = f"x:tweet:{rest_id}"
+            if prev_id and ext_id == prev_id:
+                return out, first_id
+            if first_id is None:
+                first_id = ext_id
+            handle = _extract_x_user_handle(result)
+            legacy = result.get("legacy") or {}
+            quoted_res = ((result.get("quoted_status_result") or {}).get("result") or {})
+            if isinstance(quoted_res, dict) and quoted_res.get("__typename") == "TweetWithVisibilityResults":
+                quoted_res = quoted_res.get("tweet") or {}
+            quoted_text = ""
+            if isinstance(quoted_res, dict) and quoted_res.get("rest_id"):
+                q_handle = _extract_x_user_handle(quoted_res)
+                _, q_body = _extract_x_tweet_body(quoted_res)
+                if q_body:
+                    quoted_text = f"@{q_handle}: {q_body}"
+            out.append(
+                ItemRef(
+                    external_id=ext_id,
+                    title=title or f"X post {rest_id}",
+                    url=f"https://x.com/{handle}/status/{rest_id}",
+                    source_id="x",
+                    published_at=str(legacy.get("created_at") or "") or None,
+                    summary=full_text[:300],
+                    author=f"@{handle}",
+                    metadata={
+                        "full_text": full_text,
+                        "quoted_text": quoted_text,
+                        "tweet_id": rest_id,
+                        "collector_note": f"{collector_note_prefix} from @{handle}",
+                    },
+                )
+            )
+    return out, first_id
+
+
 class XBookmarkPlugin(BookmarkSourcePlugin):
     plugin_id = "x"
     display_name = "X (Twitter) Bookmarks & Likes"
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._discovered_ops: dict[str, tuple[str, list[str]]] = {}
+
+    async def _discover_graphql_ops(self, cookie_hdr: str, *, need_bookmarks: bool, need_likes: bool) -> dict[str, tuple[str, list[str]]]:
+        """Discover live X GraphQL queryIds and featureSwitches from X web client JS bundles."""
+        found = dict(self._discovered_ops)
+        if (not need_bookmarks or "Bookmarks" in found) and (not need_likes or "Likes" in found):
+            return found
+        # Note: X returns 401 on HTML pages when an Authorization Bearer header is attached.
+        html_headers = {
+            "Accept": "text/html,application/xhtml+xml",
+            "Cookie": cookie_hdr,
+        }
+        try:
+            async with self._client(html_headers) as html_client:
+                home_resp = await html_client.get("https://x.com/home")
+                if home_resp.status_code != 200 or not home_resp.text:
+                    return found
+                home_html = home_resp.text
+            async with self._client({"Accept": "*/*"}) as js_client:
+                main_match = re.search(
+                    r"https://abs\.twimg\.com/responsive-web/client-web/main\.[A-Za-z0-9_-]+\.js",
+                    home_html,
+                )
+                if main_match:
+                    mj_resp = await js_client.get(main_match.group(0))
+                    if mj_resp.status_code == 200:
+                        for op in ("Likes", "Bookmarks"):
+                            parsed = _extract_x_graphql_op_from_js(mj_resp.text, op)
+                            if parsed:
+                                found[op] = parsed
+                if need_bookmarks and "Bookmarks" not in found:
+                    chunk_defs = re.findall(
+                        r'(\d+):"((?:shared~|bundle\.|api\.)[^"]*Bookmark[^"]*)"',
+                        home_html,
+                    )
+                    for cid, cname in chunk_defs[:8]:
+                        mh = re.search(rf'(?:^|[,{{]){cid}:"([a-f0-9]{{8,20}})"', home_html)
+                        if not mh:
+                            continue
+                        chunk_url = f"https://abs.twimg.com/responsive-web/client-web/{cname}.{mh.group(1)}a.js"
+                        cj_resp = await js_client.get(chunk_url)
+                        if cj_resp.status_code != 200:
+                            continue
+                        parsed = _extract_x_graphql_op_from_js(cj_resp.text, "Bookmarks")
+                        if parsed:
+                            found["Bookmarks"] = parsed
+                            break
+        except Exception:
+            pass
+        self._discovered_ops.update(found)
+        return found
 
     async def list_new_items(self, cursor: str | None) -> ListResult:
         st = self.cookie_store.platform_status("x")
@@ -461,6 +658,14 @@ class XBookmarkPlugin(BookmarkSourcePlugin):
                 next_cursor=prev_cursor,
                 errors=[{"plugin_id": "x", "error": "Missing or expired X auth_token/ct0 cookie"}],
             )
+        cfg = self._plugin_config()
+        include_bookmarks = bool(cfg.get("include_bookmarks", True))
+        include_likes = bool(cfg.get("include_likes", True))
+        twid_raw = unquote(str(cmap.get("twid") or ""))
+        m_uid = re.search(r"(\d+)", twid_raw)
+        user_id = str(cfg.get("user_id") or (m_uid.group(1) if m_uid else "")).strip()
+
+        cookie_hdr = self.cookie_store.cookie_header_for("x")
         ct0 = cmap.get("ct0", "")
         headers = self._auth_headers(
             {
@@ -469,88 +674,170 @@ class XBookmarkPlugin(BookmarkSourcePlugin):
                 "x-twitter-auth-type": "OAuth2Session",
                 "x-twitter-active-user": "yes",
                 "Accept": "application/json",
+                "Referer": "https://x.com/",
             }
         )
-        params = {
-            "variables": json.dumps({"count": 20, "includePromotedContent": False}),
-            "features": json.dumps({"responsive_web_graphql_exclude_directive_enabled": True}),
-        }
-        query_id = str(self._plugin_config().get("graphql_bookmarks_query_id") or _X_DEFAULT_BOOKMARKS_QUERY_ID).strip()
+        bucket_cursors = _decode_bucket_cursors(prev_cursor)
+        next_cursors = dict(bucket_cursors)
+        legacy_cursor = bucket_cursors.get("__legacy__")
         items: list[ItemRef] = []
+        seen_ids: dict[str, ItemRef] = {}
+        errors: list[dict[str, Any]] = []
+        succeeded_buckets = 0
+        did_discover = False
+
+        def _build_features(fkeys: list[str] | None) -> dict[str, bool]:
+            if fkeys:
+                return {k: True for k in fkeys}
+            return {"responsive_web_graphql_exclude_directive_enabled": True}
+
+        async def _call_op(
+            client: httpx.AsyncClient,
+            op_name: str,
+            qid: str,
+            variables: dict[str, Any],
+            fkeys: list[str] | None,
+        ) -> httpx.Response:
+            params = {
+                "variables": json.dumps(variables),
+                "features": json.dumps(_build_features(fkeys)),
+                "fieldToggles": json.dumps({"withArticlePlainText": True}),
+            }
+            return await client.get(f"https://x.com/i/api/graphql/{quote(qid)}/{op_name}", params=params)
+
+        def _merge_bucket(bucket_items: list[ItemRef]) -> None:
+            for it in bucket_items:
+                if it.external_id in seen_ids:
+                    existing = seen_ids[it.external_id]
+                    note = str(existing.metadata.get("collector_note") or "")
+                    if "bookmark" in note.lower() and "like" in str(it.metadata.get("collector_note") or "").lower():
+                        existing.metadata["collector_note"] = note.replace("X bookmark", "X bookmark & like")
+                    continue
+                seen_ids[it.external_id] = it
+                items.append(it)
+
         try:
             async with self._client(headers) as client:
-                resp = await client.get(f"https://x.com/i/api/graphql/{quote(query_id)}/Bookmarks", params=params)
-                if resp.status_code in {401, 403}:
-                    self.logger.log("WARN", "ingest.bookmarks.x", "X auth expired during bookmark sync", plugin_id="x", error_kind="auth_expired", detail={"http_status": resp.status_code})
-                    return ListResult(outcome=SyncOutcome.AUTH_EXPIRED, next_cursor=prev_cursor, errors=[{"plugin_id": "x", "error": f"HTTP {resp.status_code}"}])
-                if resp.status_code in {429, 503}:
-                    return ListResult(outcome=SyncOutcome.RATE_LIMITED, next_cursor=prev_cursor, errors=[{"plugin_id": "x", "error": f"HTTP {resp.status_code}"}])
-                if resp.status_code == 404:
-                    err_msg = (
-                        "HTTP 404: X GraphQL Bookmarks queryId expired; update "
-                        "graphql_bookmarks_query_id in plugin config or run agent-reach login twitter"
-                    )
-                    self.logger.log("WARN", "ingest.bookmarks.x", err_msg, plugin_id="x", detail={"http_status": 404})
-                    return ListResult(outcome=SyncOutcome.CONTENT_FETCH_FAILED, next_cursor=prev_cursor, errors=[{"plugin_id": "x", "error": err_msg}])
-                if resp.status_code >= 400:
-                    return ListResult(outcome=SyncOutcome.CONTENT_FETCH_FAILED, next_cursor=prev_cursor, errors=[{"plugin_id": "x", "error": f"HTTP {resp.status_code}"}])
-                payload = _safe_json_dict(resp)
-                if payload is None:
-                    return ListResult(outcome=SyncOutcome.CONTENT_FETCH_FAILED, next_cursor=prev_cursor, errors=[{"plugin_id": "x", "error": "X bookmarks endpoint returned non-JSON"}])
+                if include_bookmarks:
+                    cached_bm = self._discovered_ops.get("Bookmarks")
+                    cfg_bm_qid = str(cfg.get("graphql_bookmarks_query_id") or "").strip()
+                    bm_qid = cfg_bm_qid or (cached_bm[0] if cached_bm else _X_DEFAULT_BOOKMARKS_QUERY_ID)
+                    bm_fkeys = cached_bm[1] if (cached_bm and not cfg_bm_qid) else None
+                    bm_vars = {"count": 20, "includePromotedContent": False}
+                    resp = await _call_op(client, "Bookmarks", bm_qid, bm_vars, bm_fkeys)
+                    if resp.status_code == 404:
+                        ops = await self._discover_graphql_ops(
+                            cookie_hdr,
+                            need_bookmarks=True,
+                            need_likes=bool(include_likes and user_id),
+                        )
+                        did_discover = True
+                        if "Bookmarks" in ops and ops["Bookmarks"][0] != bm_qid:
+                            bm_qid, bm_fkeys = ops["Bookmarks"]
+                            resp = await _call_op(client, "Bookmarks", bm_qid, bm_vars, bm_fkeys)
+                    if resp.status_code in {401, 403}:
+                        self.logger.log("WARN", "ingest.bookmarks.x", "X auth expired during bookmark sync", plugin_id="x", error_kind="auth_expired", detail={"http_status": resp.status_code})
+                        return ListResult(outcome=SyncOutcome.AUTH_EXPIRED, next_cursor=prev_cursor, errors=[{"plugin_id": "x", "error": f"HTTP {resp.status_code}"}])
+                    if resp.status_code in {429, 503}:
+                        return ListResult(outcome=SyncOutcome.RATE_LIMITED, next_cursor=prev_cursor, errors=[{"plugin_id": "x", "error": f"HTTP {resp.status_code}"}])
+                    if resp.status_code == 404:
+                        err_msg = (
+                            "HTTP 404: X GraphQL Bookmarks queryId expired; update "
+                            "graphql_bookmarks_query_id in plugin config or run agent-reach login twitter"
+                        )
+                        self.logger.log("WARN", "ingest.bookmarks.x", err_msg, plugin_id="x", detail={"http_status": 404})
+                        errors.append({"plugin_id": "x", "bucket": "bookmarks", "error": err_msg})
+                    elif resp.status_code >= 400:
+                        errors.append({"plugin_id": "x", "bucket": "bookmarks", "error": f"HTTP {resp.status_code}"})
+                    else:
+                        payload = _safe_json_dict(resp)
+                        if payload is None:
+                            errors.append({"plugin_id": "x", "bucket": "bookmarks", "error": "X bookmarks endpoint returned non-JSON"})
+                        else:
+                            succeeded_buckets += 1
+                            instrs = (
+                                ((payload.get("data") or {}).get("bookmark_timeline_v2") or {})
+                                .get("timeline", {})
+                                .get("instructions", [])
+                            )
+                            bm_items, bm_first = _parse_x_timeline_entries(
+                                instrs,
+                                prev_id=bucket_cursors.get("bookmarks") or legacy_cursor,
+                                collector_note_prefix="X bookmark",
+                            )
+                            _merge_bucket(bm_items)
+                            if bm_first:
+                                next_cursors["bookmarks"] = bm_first
+
+                if include_likes and user_id:
+                    cfg_likes_qid = str(cfg.get("graphql_likes_query_id") or "").strip()
+                    cached_likes = self._discovered_ops.get("Likes")
+                    if not cfg_likes_qid and not cached_likes and not did_discover:
+                        ops = await self._discover_graphql_ops(cookie_hdr, need_bookmarks=False, need_likes=True)
+                        cached_likes = ops.get("Likes")
+                    elif not cfg_likes_qid and not cached_likes:
+                        cached_likes = self._discovered_ops.get("Likes")
+                    likes_qid = cfg_likes_qid or (cached_likes[0] if cached_likes else "")
+                    likes_fkeys = cached_likes[1] if (cached_likes and not cfg_likes_qid) else None
+                    if not likes_qid:
+                        err_msg = (
+                            "Unable to discover X GraphQL Likes queryId; set "
+                            "graphql_likes_query_id in plugin config"
+                        )
+                        self.logger.log("WARN", "ingest.bookmarks.x", err_msg, plugin_id="x")
+                        errors.append({"plugin_id": "x", "bucket": "likes", "error": err_msg})
+                    else:
+                        likes_vars = {
+                            "userId": user_id,
+                            "count": 20,
+                            "includePromotedContent": False,
+                            "withClientEventToken": False,
+                            "withBirdwatchNotes": False,
+                            "withVoice": True,
+                        }
+                        l_resp = await _call_op(client, "Likes", likes_qid, likes_vars, likes_fkeys)
+                        if l_resp.status_code == 404 and not did_discover:
+                            self._discovered_ops.pop("Likes", None)
+                            ops = await self._discover_graphql_ops(cookie_hdr, need_bookmarks=False, need_likes=True)
+                            if "Likes" in ops and ops["Likes"][0] != likes_qid:
+                                likes_qid, likes_fkeys = ops["Likes"]
+                                l_resp = await _call_op(client, "Likes", likes_qid, likes_vars, likes_fkeys)
+                        if l_resp.status_code in {401, 403}:
+                            self.logger.log("WARN", "ingest.bookmarks.x", "X auth expired during likes sync", plugin_id="x", error_kind="auth_expired", detail={"http_status": l_resp.status_code})
+                            return ListResult(outcome=SyncOutcome.AUTH_EXPIRED, next_cursor=prev_cursor, errors=[{"plugin_id": "x", "error": f"HTTP {l_resp.status_code}"}])
+                        if l_resp.status_code in {429, 503}:
+                            return ListResult(outcome=SyncOutcome.RATE_LIMITED, next_cursor=prev_cursor, errors=[{"plugin_id": "x", "error": f"HTTP {l_resp.status_code}"}])
+                        if l_resp.status_code >= 400:
+                            errors.append({"plugin_id": "x", "bucket": "likes", "error": f"X Likes HTTP {l_resp.status_code}"})
+                        else:
+                            l_payload = _safe_json_dict(l_resp)
+                            if l_payload is None:
+                                errors.append({"plugin_id": "x", "bucket": "likes", "error": "X likes endpoint returned non-JSON"})
+                            else:
+                                succeeded_buckets += 1
+                                ures = ((l_payload.get("data") or {}).get("user") or {}).get("result") or {}
+                                tl = (ures.get("timeline_v2") or ures.get("timeline") or {}).get("timeline") or {}
+                                l_items, l_first = _parse_x_timeline_entries(
+                                    tl.get("instructions") or [],
+                                    prev_id=bucket_cursors.get("likes") or legacy_cursor,
+                                    collector_note_prefix="X like",
+                                )
+                                _merge_bucket(l_items)
+                                if l_first:
+                                    next_cursors["likes"] = l_first
         except Exception as exc:
             self.logger.log("WARN", "ingest.bookmarks.x", f"X bookmark request error: {type(exc).__name__}", plugin_id="x")
             return ListResult(outcome=SyncOutcome.CONTENT_FETCH_FAILED, next_cursor=prev_cursor, errors=[{"plugin_id": "x", "error": str(exc)[:200]}])
 
-        instructions = (
-            ((payload.get("data") or {}).get("bookmark_timeline_v2") or {})
-            .get("timeline", {})
-            .get("instructions", [])
-        )
-        for instr in instructions:
-            for entry in instr.get("entries") or []:
-                result = (
-                    ((entry.get("content") or {}).get("itemContent") or {})
-                    .get("tweet_results", {})
-                    .get("result", {})
-                )
-                if result.get("__typename") == "TweetWithVisibilityResults":
-                    result = result.get("tweet") or {}
-                rest_id = str(result.get("rest_id") or "")
-                legacy = result.get("legacy") or {}
-                full_text = str(legacy.get("full_text") or "").strip()
-                if not rest_id or not full_text:
-                    continue
-                ext_id = f"x:tweet:{rest_id}"
-                if prev_cursor and ext_id == prev_cursor:
-                    break
-                handle = str(
-                    (((result.get("core") or {}).get("user_results") or {}).get("result") or {})
-                    .get("legacy", {})
-                    .get("screen_name")
-                    or "i"
-                )
-                tweet_url = f"https://x.com/{handle}/status/{rest_id}"
-                title = full_text.splitlines()[0][:80]
-                items.append(
-                    ItemRef(
-                        external_id=ext_id,
-                        title=title,
-                        url=tweet_url,
-                        source_id="x",
-                        published_at=str(legacy.get("created_at") or "") or None,
-                        summary=full_text[:300],
-                        author=f"@{handle}",
-                        metadata={
-                            "full_text": full_text,
-                            "tweet_id": rest_id,
-                            "collector_note": f"X bookmark from @{handle}",
-                        },
-                    )
-                )
-
+        if errors and succeeded_buckets == 0:
+            return ListResult(outcome=SyncOutcome.CONTENT_FETCH_FAILED, items=[], next_cursor=prev_cursor, errors=errors)
         if not items:
+            if errors:
+                return ListResult(outcome=SyncOutcome.CONTENT_FETCH_FAILED, items=[], next_cursor=prev_cursor, errors=errors)
             return ListResult(outcome=SyncOutcome.ZERO_NEW, items=[], next_cursor=prev_cursor)
-        return ListResult(outcome=SyncOutcome.SUCCESS, items=items, next_cursor=items[0].external_id)
+        encoded_next = _encode_bucket_cursors(next_cursors) or items[0].external_id
+        outcome = SyncOutcome.PARTIAL_SUCCESS if errors else SyncOutcome.SUCCESS
+        return ListResult(outcome=outcome, items=items, next_cursor=encoded_next, errors=errors)
 
     async def fetch_item_content(self, item: ItemRef) -> FetchedContent:
         body = str(item.metadata.get("full_text") or item.summary or item.title)
@@ -563,10 +850,14 @@ class XBookmarkPlugin(BookmarkSourcePlugin):
                         body = ar_text
             except Exception:
                 pass
+        md = f"# {item.title}\n\n{body}\n"
+        quoted = str(item.metadata.get("quoted_text") or "").strip()
+        if quoted:
+            md += f"\n> **Quoted:**\n> {quoted}\n"
         return FetchedContent(
             outcome=SyncOutcome.SUCCESS,
             title=item.title,
-            body=f"# {item.title}\n\n{body}\n",
+            body=md,
             canonical_url=item.url,
             author=item.author,
             published_at=item.published_at,
@@ -574,9 +865,80 @@ class XBookmarkPlugin(BookmarkSourcePlugin):
         )
 
 
+def _parse_weibo_entries(
+    raw_entries: Any,
+    *,
+    prev_id: str | None,
+    collector_note: str,
+) -> tuple[list[ItemRef], str | None]:
+    out: list[ItemRef] = []
+    first_id: str | None = None
+    if not isinstance(raw_entries, list):
+        return out, first_id
+    for entry in raw_entries:
+        if not isinstance(entry, dict):
+            continue
+        idstr = str(entry.get("idstr") or entry.get("id") or "")
+        mblogid = str(entry.get("mblogid") or idstr)
+        if not idstr:
+            continue
+        ext_id = f"weibo:{idstr}"
+        if prev_id and ext_id == prev_id:
+            break
+        if first_id is None:
+            first_id = ext_id
+        text_raw = str(entry.get("text_raw") or _clean_html(str(entry.get("text") or ""))).strip()
+        user = entry.get("user") or {}
+        if not isinstance(user, dict):
+            user = {}
+        author = str(user.get("screen_name") or "")
+        uid = str(user.get("idstr") or user.get("id") or "u")
+        retweet = entry.get("retweeted_status") or {}
+        if not isinstance(retweet, dict):
+            retweet = {}
+        retweet_text = str(retweet.get("text_raw") or _clean_html(str(retweet.get("text") or ""))).strip()
+        title = text_raw.splitlines()[0][:70] if text_raw else f"Weibo {mblogid}"
+        out.append(
+            ItemRef(
+                external_id=ext_id,
+                title=title,
+                url=f"https://weibo.com/{uid}/{mblogid}",
+                source_id="weibo",
+                published_at=str(entry.get("created_at") or "") or None,
+                summary=text_raw[:300],
+                author=author,
+                metadata={
+                    "mblogid": mblogid,
+                    "is_long_text": bool(entry.get("isLongText")),
+                    "text_raw": text_raw,
+                    "retweet_text": retweet_text,
+                    "collector_note": collector_note,
+                },
+            )
+        )
+    return out, first_id
+
+
 class WeiboBookmarkPlugin(BookmarkSourcePlugin):
     plugin_id = "weibo"
     display_name = "Weibo Favorites & Likes"
+
+    async def _resolve_uid(self, client: httpx.AsyncClient, cfg: dict[str, Any]) -> str:
+        configured = str(cfg.get("uid") or "").strip()
+        if configured:
+            return configured
+        try:
+            r_cfg = await client.get("https://m.weibo.cn/api/config")
+            if r_cfg.status_code == 200:
+                payload = _safe_json_dict(r_cfg) or {}
+                data = payload.get("data")
+                if isinstance(data, dict):
+                    uid = str(data.get("uid") or "").strip()
+                    if uid.isdigit():
+                        return uid
+        except Exception:
+            pass
+        return ""
 
     async def list_new_items(self, cursor: str | None) -> ListResult:
         st = self.cookie_store.platform_status("weibo")
@@ -587,68 +949,100 @@ class WeiboBookmarkPlugin(BookmarkSourcePlugin):
                 next_cursor=prev_cursor,
                 errors=[{"plugin_id": "weibo", "error": "Missing or expired Weibo SUB cookie"}],
             )
+        cfg = self._plugin_config()
+        include_favorites = bool(cfg.get("include_favorites", True))
+        include_likes = bool(cfg.get("include_likes", True))
         cmap = self.cookie_store.cookie_map_for("weibo")
         extra = {"Accept": "application/json", "Referer": "https://weibo.com/"}
         if "XSRF-TOKEN" in cmap:
             extra["X-XSRF-TOKEN"] = cmap["XSRF-TOKEN"]
         headers = self._auth_headers(extra)
 
+        bucket_cursors = _decode_bucket_cursors(prev_cursor)
+        next_cursors = dict(bucket_cursors)
+        legacy_cursor = bucket_cursors.get("__legacy__")
         items: list[ItemRef] = []
+        seen_ids: dict[str, ItemRef] = {}
+        errors: list[dict[str, Any]] = []
+        succeeded_buckets = 0
+
+        def _merge(bucket_items: list[ItemRef]) -> None:
+            for it in bucket_items:
+                if it.external_id in seen_ids:
+                    existing = seen_ids[it.external_id]
+                    if existing.metadata.get("collector_note") == "Weibo favorite" and it.metadata.get("collector_note") == "Weibo like":
+                        existing.metadata["collector_note"] = "Weibo favorite & like"
+                    continue
+                seen_ids[it.external_id] = it
+                items.append(it)
+
         try:
             async with self._client(headers) as client:
-                resp = await client.get("https://weibo.com/ajax/favorites/all_fav", params={"page": 1, "with_total": "true"})
-                if resp.status_code in {401, 403}:
-                    return ListResult(outcome=SyncOutcome.AUTH_EXPIRED, next_cursor=prev_cursor, errors=[{"plugin_id": "weibo", "error": f"HTTP {resp.status_code}"}])
-                if resp.status_code in {429, 503}:
-                    return ListResult(outcome=SyncOutcome.RATE_LIMITED, next_cursor=prev_cursor, errors=[{"plugin_id": "weibo", "error": f"HTTP {resp.status_code}"}])
-                if resp.status_code != 200:
-                    return ListResult(outcome=SyncOutcome.CONTENT_FETCH_FAILED, next_cursor=prev_cursor, errors=[{"plugin_id": "weibo", "error": f"Weibo favorites HTTP {resp.status_code}"}])
-                data = _safe_json_dict(resp)
-                if data is None:
-                    return ListResult(outcome=SyncOutcome.CONTENT_FETCH_FAILED, next_cursor=prev_cursor, errors=[{"plugin_id": "weibo", "error": "Weibo favorites returned non-JSON"}])
-                if data.get("ok") != 1:
-                    return ListResult(outcome=SyncOutcome.AUTH_EXPIRED, next_cursor=prev_cursor, errors=[{"plugin_id": "weibo", "error": "Weibo session expired or login redirect"}])
-                raw_data = data.get("data")
-                if isinstance(raw_data, dict):
-                    entries = raw_data.get("status") or raw_data.get("list") or raw_data.get("statuses") or []
-                elif isinstance(raw_data, list):
-                    entries = raw_data
-                else:
-                    entries = []
-                for entry in entries:
-                    if not isinstance(entry, dict):
-                        continue
-                    idstr = str(entry.get("idstr") or entry.get("id") or "")
-                    mblogid = str(entry.get("mblogid") or idstr)
-                    if not idstr:
-                        continue
-                    ext_id = f"weibo:{idstr}"
-                    if prev_cursor and ext_id == prev_cursor:
-                        break
-                    text_raw = str(entry.get("text_raw") or _clean_html(str(entry.get("text") or ""))).strip()
-                    author = str((entry.get("user") or {}).get("screen_name") or "")
-                    uid = str((entry.get("user") or {}).get("idstr") or (entry.get("user") or {}).get("id") or "u")
-                    retweet = entry.get("retweeted_status") or {}
-                    retweet_text = str(retweet.get("text_raw") or _clean_html(str(retweet.get("text") or ""))).strip()
-                    title = text_raw.splitlines()[0][:70] if text_raw else f"Weibo {mblogid}"
-                    items.append(
-                        ItemRef(
-                            external_id=ext_id,
-                            title=title,
-                            url=f"https://weibo.com/{uid}/{mblogid}",
-                            source_id="weibo",
-                            published_at=str(entry.get("created_at") or "") or None,
-                            summary=text_raw[:300],
-                            author=author,
-                            metadata={
-                                "mblogid": mblogid,
-                                "is_long_text": bool(entry.get("isLongText")),
-                                "text_raw": text_raw,
-                                "retweet_text": retweet_text,
-                                "collector_note": "Weibo favorite",
-                            },
-                        )
-                    )
+                if include_favorites:
+                    resp = await client.get("https://weibo.com/ajax/favorites/all_fav", params={"page": 1, "with_total": "true"})
+                    if resp.status_code in {401, 403}:
+                        return ListResult(outcome=SyncOutcome.AUTH_EXPIRED, next_cursor=prev_cursor, errors=[{"plugin_id": "weibo", "error": f"HTTP {resp.status_code}"}])
+                    if resp.status_code in {429, 503}:
+                        return ListResult(outcome=SyncOutcome.RATE_LIMITED, next_cursor=prev_cursor, errors=[{"plugin_id": "weibo", "error": f"HTTP {resp.status_code}"}])
+                    if resp.status_code != 200:
+                        errors.append({"plugin_id": "weibo", "bucket": "favorites", "error": f"Weibo favorites HTTP {resp.status_code}"})
+                    else:
+                        data = _safe_json_dict(resp)
+                        if data is None:
+                            errors.append({"plugin_id": "weibo", "bucket": "favorites", "error": "Weibo favorites returned non-JSON"})
+                        elif data.get("ok") != 1:
+                            return ListResult(outcome=SyncOutcome.AUTH_EXPIRED, next_cursor=prev_cursor, errors=[{"plugin_id": "weibo", "error": "Weibo session expired or login redirect"}])
+                        else:
+                            succeeded_buckets += 1
+                            raw_data = data.get("data")
+                            if isinstance(raw_data, dict):
+                                entries = raw_data.get("status") or raw_data.get("list") or raw_data.get("statuses") or []
+                            elif isinstance(raw_data, list):
+                                entries = raw_data
+                            else:
+                                entries = []
+                            fav_items, fav_first = _parse_weibo_entries(
+                                entries,
+                                prev_id=bucket_cursors.get("favorites") or legacy_cursor,
+                                collector_note="Weibo favorite",
+                            )
+                            _merge(fav_items)
+                            if fav_first:
+                                next_cursors["favorites"] = fav_first
+
+                if include_likes:
+                    uid = await self._resolve_uid(client, cfg)
+                    if uid:
+                        l_resp = await client.get("https://weibo.com/ajax/statuses/likelist", params={"uid": uid, "page": 1})
+                        if l_resp.status_code in {401, 403}:
+                            return ListResult(outcome=SyncOutcome.AUTH_EXPIRED, next_cursor=prev_cursor, errors=[{"plugin_id": "weibo", "error": f"HTTP {l_resp.status_code}"}])
+                        if l_resp.status_code in {429, 503}:
+                            return ListResult(outcome=SyncOutcome.RATE_LIMITED, next_cursor=prev_cursor, errors=[{"plugin_id": "weibo", "error": f"HTTP {l_resp.status_code}"}])
+                        if l_resp.status_code != 200:
+                            errors.append({"plugin_id": "weibo", "bucket": "likes", "error": f"Weibo likelist HTTP {l_resp.status_code}"})
+                        else:
+                            l_data = _safe_json_dict(l_resp)
+                            if l_data is None:
+                                errors.append({"plugin_id": "weibo", "bucket": "likes", "error": "Weibo likelist returned non-JSON"})
+                            elif l_data.get("ok") != 1:
+                                errors.append({"plugin_id": "weibo", "bucket": "likes", "error": "Weibo likelist ok != 1"})
+                            else:
+                                succeeded_buckets += 1
+                                raw_likes = l_data.get("data")
+                                if isinstance(raw_likes, dict):
+                                    like_entries = raw_likes.get("list") or raw_likes.get("status") or raw_likes.get("statuses") or []
+                                elif isinstance(raw_likes, list):
+                                    like_entries = raw_likes
+                                else:
+                                    like_entries = []
+                                like_items, like_first = _parse_weibo_entries(
+                                    like_entries,
+                                    prev_id=bucket_cursors.get("likes") or legacy_cursor,
+                                    collector_note="Weibo like",
+                                )
+                                _merge(like_items)
+                                if like_first:
+                                    next_cursors["likes"] = like_first
         except Exception as exc:
             self.logger.log(
                 "WARN",
@@ -659,9 +1053,15 @@ class WeiboBookmarkPlugin(BookmarkSourcePlugin):
             )
             return ListResult(outcome=SyncOutcome.CONTENT_FETCH_FAILED, next_cursor=prev_cursor, errors=[{"plugin_id": "weibo", "error": str(exc)[:200]}])
 
+        if errors and succeeded_buckets == 0:
+            return ListResult(outcome=SyncOutcome.CONTENT_FETCH_FAILED, items=[], next_cursor=prev_cursor, errors=errors)
         if not items:
+            if errors:
+                return ListResult(outcome=SyncOutcome.CONTENT_FETCH_FAILED, items=[], next_cursor=prev_cursor, errors=errors)
             return ListResult(outcome=SyncOutcome.ZERO_NEW, items=[], next_cursor=prev_cursor)
-        return ListResult(outcome=SyncOutcome.SUCCESS, items=items, next_cursor=items[0].external_id)
+        encoded_next = _encode_bucket_cursors(next_cursors) or items[0].external_id
+        outcome = SyncOutcome.PARTIAL_SUCCESS if errors else SyncOutcome.SUCCESS
+        return ListResult(outcome=outcome, items=items, next_cursor=encoded_next, errors=errors)
 
     async def fetch_item_content(self, item: ItemRef) -> FetchedContent:
         body = str(item.metadata.get("text_raw") or item.summary or item.title)
@@ -685,7 +1085,7 @@ class WeiboBookmarkPlugin(BookmarkSourcePlugin):
                             canonical_url=item.url,
                             error=f"Weibo longtext HTTP {resp.status_code}",
                         )
-                    payload = resp.json() or {}
+                    payload = _safe_json_dict(resp) or {}
                     if payload.get("ok") != 1:
                         return FetchedContent(
                             outcome=SyncOutcome.CONTENT_FETCH_FAILED,
@@ -1102,7 +1502,13 @@ async def sync_bookmark_source(
 ) -> dict[str, Any]:
     prev_cursor = read_source_cursor(db, plugin.plugin_id)
     list_res = await plugin.list_new_items(prev_cursor)
-    if list_res.outcome in {SyncOutcome.AUTH_EXPIRED, SyncOutcome.RATE_LIMITED, SyncOutcome.DEPENDENCY_MISSING}:
+    if list_res.outcome in {
+        SyncOutcome.AUTH_EXPIRED,
+        SyncOutcome.RATE_LIMITED,
+        SyncOutcome.DEPENDENCY_MISSING,
+        SyncOutcome.CONTENT_FETCH_FAILED,
+        SyncOutcome.UNAVAILABLE,
+    }:
         err_msg = list_res.errors[0].get("error", list_res.outcome.value) if list_res.errors else list_res.outcome.value
         _mark_source_health(db, plugin.plugin_id, plugin.plugin_id, plugin.display_name, "degraded", err_msg)
         return {
@@ -1153,17 +1559,57 @@ async def sync_bookmark_source(
         if ctx is not None:
             ctx.mark_phase_done(item_key, JobPhase.FETCHED, {"url": fetched.canonical_url or item.url})
         note = str(fetched.metadata.get("collector_note") or item.metadata.get("collector_note") or "")
+        canonical = unwrap_redirect_url(fetched.canonical_url or item.url)
+        raw_body = format_markdown(fetched.body or item.summary or item.title) + "\n"
+        norm_url = canonicalize_url(canonical)
+        target_doc_id = new_id("doc_")
+        if norm_url:
+            with db.connect() as conn:
+                existing_row = conn.execute(
+                    "SELECT id FROM documents WHERE canonical_url = ? LIMIT 1",
+                    (norm_url,),
+                ).fetchone()
+                if existing_row is not None:
+                    target_doc_id = str(existing_row["id"])
+        attachments: list[str] = []
+        if "![" in raw_body:
+            default_referer = {
+                "zhihu": "https://www.zhihu.com/",
+                "weibo": "https://weibo.com/",
+                "x": "https://x.com/",
+            }.get(plugin.plugin_id, "")
+            if isinstance(plugin, BookmarkSourcePlugin):
+                async with plugin._client() as img_client:
+                    raw_body, attachments = await localize_markdown_images(
+                        raw_body,
+                        vault_dir=coord.vault_dir,
+                        doc_id=target_doc_id,
+                        client=img_client,
+                        referer=default_referer,
+                    )
+            else:
+                async with httpx.AsyncClient(headers={"User-Agent": _USER_AGENT}, timeout=15.0, follow_redirects=True) as img_client:
+                    raw_body, attachments = await localize_markdown_images(
+                        raw_body,
+                        vault_dir=coord.vault_dir,
+                        doc_id=target_doc_id,
+                        client=img_client,
+                        referer=default_referer,
+                    )
+            raw_body = raw_body.rstrip("\n") + "\n"
         res = ingest_document(
             coord,
             title=fetched.title or item.title,
-            body=fetched.body or item.summary or item.title,
-            source_type="bookmark",
+            body=raw_body,
+            source_type=plugin.plugin_id,
             channel=plugin.plugin_id,
             origin_ref=origin_ref,
             author=fetched.author or item.author,
             published_at=fetched.published_at or item.published_at,
-            canonical_url=fetched.canonical_url or item.url,
+            canonical_url=canonical,
+            attachments=attachments,
             collector_note=note,
+            doc_id_override=target_doc_id,
         )
         ingested_ids.append(res.doc_id)
         if ctx is not None:

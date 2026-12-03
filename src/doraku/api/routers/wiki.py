@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import mimetypes
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from doraku.api.auth import require_auth
@@ -169,8 +172,15 @@ async def get_document_detail(
         full_para = "\n".join(body_lines[s_line - 1 : e_line]).strip()
         blk["text"] = full_para or str(blk.get("snippet") or "")
 
+    doc_dict = dict(doc)
+    first_channel = str(discoveries[0].get("channel") or "").strip() if discoveries else ""
+    resolved_channel = first_channel or str(doc_dict.get("source_type") or "")
+    doc_dict["channel"] = resolved_channel
+    if doc_dict.get("source_type") == "bookmark" and resolved_channel and resolved_channel != "bookmark":
+        doc_dict["source_type"] = resolved_channel
+
     return {
-        **dict(doc),
+        **doc_dict,
         "body": body,
         "versions": versions,
         "blocks": blocks,
@@ -178,6 +188,25 @@ async def get_document_detail(
         "discoveries": discoveries,
         "related_topics": related_topics,
     }
+
+
+@router.get("/assets/{asset_path:path}")
+async def get_vault_asset(
+    asset_path: str,
+    c: DorakuContainer = Depends(get_container),
+) -> FileResponse:
+    if not asset_path or "\x00" in asset_path:
+        raise HTTPException(status_code=400, detail="Invalid asset path")
+    assets_root = (c.coord.vault_dir / "raw" / "assets").resolve()
+    candidate = (assets_root / Path(asset_path.lstrip("/"))).resolve()
+    if not candidate.is_relative_to(assets_root) or candidate == assets_root or not candidate.is_file():
+        raise HTTPException(status_code=404, detail="Asset not found")
+    media_type, _ = mimetypes.guess_type(candidate.name)
+    resolved_mime = media_type or "application/octet-stream"
+    headers = {"X-Content-Type-Options": "nosniff", "Cache-Control": "private, max-age=3600"}
+    if candidate.suffix.lower() in {".svg", ".html", ".htm", ".xml"}:
+        headers["Content-Disposition"] = f'attachment; filename="{candidate.name}"'
+    return FileResponse(candidate, media_type=resolved_mime, headers=headers)
 
 
 @router.get("/wiki/log")

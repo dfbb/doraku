@@ -80,62 +80,31 @@ def _register_job_handlers(container: DorakuContainer) -> None:
                     SELECT COUNT(*) FROM documents d
                     JOIN doc_blocks b
                       ON b.doc_id = d.id AND b.version = d.current_version
-                    WHERE d.is_self = 1 AND b.speaker_role = 'self'
+                    WHERE d.is_self = 1
+                      AND (
+                        b.speaker_role = 'self'
+                        OR (d.source_type != 'personal_interview' AND b.speaker_role IS NULL)
+                      )
                     """
                 ).fetchone()[0]
             )
             self_doc_count = int(
                 conn.execute("SELECT COUNT(*) FROM documents WHERE is_self = 1").fetchone()[0]
             )
-            rss_names = [
-                str(r["name"])
-                for r in conn.execute(
-                    "SELECT name FROM sources WHERE plugin_id = 'rss' AND enabled = 1 ORDER BY name LIMIT 12"
-                ).fetchall()
-            ]
 
         notice = ""
-        if self_block_count > 0:
-            drafts = await run_cold_start_synthesis(container.coord, container.llm_router)
-        else:
+        if self_block_count == 0:
             notice = (
-                "尚未检测到本人公开表达文稿（is_self=true），已生成可编辑初始草案；"
-                "上传个人演讲、采访或思考笔记后可再次点击冷启动进行自动归纳。"
+                "检测到已上传个人访谈文稿，但尚未匹配到本人发言人姓名或别名，已生成可编辑初始草案；"
+                "请先保存本人姓名/别名后重新导入访谈。"
+                if self_doc_count > 0
+                else (
+                    "尚未检测到本人公开表达文稿（is_self=true），已生成可编辑初始草案（已参考订阅源与近期收藏生成关注线索）；"
+                    "上传个人演讲、采访或思考笔记后可再次点击冷启动进行自动归纳。"
+                )
             )
             container.logger.log("INFO", "daemon.onboarding", notice, job_id=ctx.job_id)
-            starter_defs = {
-                "methodology": (
-                    "wiki/me/methodology.md",
-                    "我的方法论",
-                    "# 我的方法论（初始草案）\n\n> 尚未导入个人文稿，可直接在此手工编辑，或上传演讲/采访后重新运行冷启动自动归纳。\n",
-                ),
-                "worldview": (
-                    "wiki/me/worldview.md",
-                    "我的世界观",
-                    "# 我的世界观（初始草案）\n\n> 尚未导入个人文稿，可直接在此手工编辑，或上传演讲/采访后重新运行冷启动自动归纳。\n",
-                ),
-                "focus": (
-                    "wiki/me/focus.md",
-                    "我目前关注的问题",
-                    "# 我目前关注的问题\n\n"
-                    "## long_term（长期核心关注）\n- _(请填写或导入个人文稿后自动归纳)_\n\n"
-                    "## current_focus（近期高优关注）\n"
-                    + ("\n".join(f"- {n}" for n in rss_names[:8]) if rss_names else "- _(请填写当前重点关注问题)_")
-                    + "\n\n## occasional（偶发跟踪）\n- _(暂无)_\n\n## paused（已暂停/冷处理）\n- _(暂无)_\n",
-                ),
-            }
-            drafts = {}
-            for kind, (rel_path, title, body) in starter_defs.items():
-                abs_path = container.coord.vault_dir / rel_path
-                if not abs_path.exists():
-                    container.coord.save_wiki_page(
-                        rel_path,
-                        {"id": f"me_{kind}", "title": title, "status": "draft"},
-                        body,
-                        validate_refs=False,
-                        log_event=("draft_init", kind),
-                    )
-                drafts[kind] = abs_path
+        drafts = await run_cold_start_synthesis(container.coord, container.llm_router)
 
         ctx.update_progress(2, 3, "Polling and screening initial RSS candidates")
         rss_res = await container.rss_plugin.list_new_items(cursor=None)

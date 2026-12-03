@@ -67,12 +67,94 @@ def _chunk_lines(lines: list[str], max_chars: int = 6000) -> list[str]:
     return chunks
 
 
+def _ensure_starter_drafts(coord: StorageCoordinator, *, self_doc_count: int) -> dict[str, Path]:
+    """Create editable starter drafts when no self-authored blocks exist yet, preserving manual edits."""
+    with coord.db.connect() as conn:
+        rss_names = [
+            str(r["name"]).strip()
+            for r in conn.execute(
+                "SELECT name FROM sources WHERE plugin_id = 'rss' AND enabled = 1 ORDER BY name LIMIT 8"
+            ).fetchall()
+            if str(r["name"] or "").strip()
+        ]
+        recent_titles = [
+            str(r["title"]).strip()
+            for r in conn.execute(
+                "SELECT title FROM documents WHERE is_self = 0 AND status = 'active' ORDER BY created_at DESC LIMIT 8"
+            ).fetchall()
+            if str(r["title"] or "").strip()
+        ]
+
+    if self_doc_count > 0:
+        guidance = (
+            "检测到已上传个人访谈文稿，但尚未匹配到本人发言人姓名或别名。"
+            "请在顶部保存你的姓名/别名后重新导入访谈，或直接在此手工编辑。"
+        )
+    else:
+        guidance = (
+            "尚未导入个人文稿，可直接在此手工编辑，"
+            "或上传个人演讲、采访、思考笔记（勾选本人表达）后重新运行冷启动自动归纳。"
+        )
+
+    focus_clues: list[str] = []
+    for name in rss_names:
+        if name not in focus_clues:
+            focus_clues.append(f"订阅源：{name}")
+    for title in recent_titles:
+        if len(focus_clues) >= 8:
+            break
+        focus_clues.append(f"近期收藏参考：{title}")
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    starter_defs = {
+        "methodology": (
+            "wiki/me/methodology.md",
+            "我的方法论",
+            "draft",
+            f"# 我的方法论（初始草案）\n\n> {guidance}\n",
+        ),
+        "worldview": (
+            "wiki/me/worldview.md",
+            "我的世界观",
+            "draft",
+            f"# 我的世界观（初始草案）\n\n> {guidance}\n",
+        ),
+        "focus": (
+            "wiki/me/focus.md",
+            "我目前关注的问题",
+            "active_draft",
+            "# 我目前关注的问题\n\n"
+            f"> {guidance}（下方线索仅来自已配置订阅源与外部收藏，非本人原话引用。）\n\n"
+            "## long_term（长期核心关注）\n- _(请填写或导入个人文稿后自动归纳)_\n\n"
+            "## current_focus（近期高优关注）\n"
+            + ("\n".join(f"- {clue}" for clue in focus_clues) if focus_clues else "- _(请填写当前重点关注问题)_")
+            + "\n\n## occasional（偶发跟踪）\n- _(暂无)_\n\n## paused（已暂停/冷处理）\n- _(暂无)_\n",
+        ),
+    }
+    drafts: dict[str, Path] = {}
+    for kind, (rel_path, title, status, body) in starter_defs.items():
+        abs_path = coord.vault_dir / rel_path
+        if not abs_path.exists():
+            coord.save_wiki_page(
+                rel_path,
+                {"id": f"me_{kind}", "title": title, "status": status, "generated_at": now_iso},
+                body,
+                validate_refs=False,
+                log_event=("draft_init", kind),
+            )
+        drafts[kind] = abs_path
+    coord.rebuild_index_md()
+    return drafts
+
+
 async def run_cold_start_synthesis(
     coord: StorageCoordinator,
     router: LLMRouter,
 ) -> dict[str, Path]:
-    """Synthesize methodology, worldview, and focus drafts strictly from is_self + speaker_role='self' blocks."""
-    templates = _load_templates()
+    """Synthesize methodology, worldview, and focus drafts strictly from self-authored blocks.
+
+    Never raises when zero self-authored blocks exist; generates editable starter drafts instead.
+    """
     with coord.db.connect() as conn:
         rows = conn.execute(
             """
@@ -82,13 +164,21 @@ async def run_cold_start_synthesis(
             JOIN doc_blocks b
               ON b.doc_id = d.id AND b.version = d.current_version
             WHERE d.is_self = 1
-              AND b.speaker_role = 'self'
+              AND (
+                b.speaker_role = 'self'
+                OR (d.source_type != 'personal_interview' AND b.speaker_role IS NULL)
+              )
             ORDER BY COALESCE(d.published_at, ''), d.id, b.start_line
             """
         ).fetchall()
+        self_doc_count = int(
+            conn.execute("SELECT COUNT(*) FROM documents WHERE is_self = 1").fetchone()[0]
+        )
 
     if not rows:
-        raise ValueError("No self-authored blocks (is_self=1, speaker_role='self') found for cold start.")
+        return _ensure_starter_drafts(coord, self_doc_count=self_doc_count)
+
+    templates = _load_templates()
 
     formatted_lines = [
         f"[[{r['doc_id']}@v{r['version']}#{r['block_id']}]] ({r['title']}): {r['snippet']}"

@@ -1,10 +1,13 @@
 import { useEffect, useState } from "react";
 import { apiClient } from "../api/client";
+import { MarkdownView, resolveSafeHref } from "../components/MarkdownView";
 
 interface FeedItem {
   doc_id: string;
   title: string;
   source_type: string;
+  channel?: string;
+  canonical_url?: string;
   author: string;
   published_at: string | null;
   topic: string;
@@ -35,6 +38,9 @@ interface DocumentDetail {
   title: string;
   author: string;
   source_type: string;
+  channel?: string;
+  canonical_url?: string;
+  published_at?: string | null;
   body: string;
   related_topics?: Array<{ rel_path: string; title: string }>;
   blocks: Array<{
@@ -190,8 +196,19 @@ export function TodayReadingPage({
               </div>
               <div className="meta-line">
                 <span>文档 ID：{activeDoc.id}</span>
-                <span>来源：{activeDoc.source_type}</span>
+                <span>来源：{activeDoc.channel || activeDoc.source_type}</span>
                 {activeDoc.author && <span>作者：{activeDoc.author}</span>}
+                {activeDoc.published_at && <span>{activeDoc.published_at.slice(0, 10)}</span>}
+                {activeDoc.canonical_url && resolveSafeHref(activeDoc.canonical_url) && (
+                  <a
+                    href={resolveSafeHref(activeDoc.canonical_url) ?? undefined}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="link-action"
+                  >
+                    查看原文
+                  </a>
+                )}
               </div>
               {activeDoc.related_topics && activeDoc.related_topics.length > 0 && (
                 <div style={{ display: "flex", flexWrap: "wrap", gap: "8px", marginBottom: "10px", fontSize: "var(--text-sm)" }}>
@@ -224,9 +241,7 @@ export function TodayReadingPage({
                         )}
                         {blk.timestamp && <span>{blk.timestamp}</span>}
                       </div>
-                      <p className="prose" style={{ margin: 0, whiteSpace: "pre-wrap" }}>
-                        {blk.text || blk.snippet}
-                      </p>
+                      <MarkdownView content={blk.text || blk.snippet} />
                     </div>
                   );
                 })}
@@ -243,7 +258,7 @@ export function TodayReadingPage({
                   </h2>
                   <div className="meta-line tabular">
                     <span>主题：{item.topic}</span>
-                    <span>来源：{item.source_type}</span>
+                    <span>来源：{item.channel || item.source_type}</span>
                     {item.author && <span>作者：{item.author}</span>}
                     {item.published_at && <span>{item.published_at.slice(0, 10)}</span>}
                   </div>

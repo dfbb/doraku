@@ -31,7 +31,15 @@ def _build_widget_cards(
         ).fetchone()[0]
         rec_rows = conn.execute(
             """
-            SELECT dr.doc_id, d.title, d.published_at, d.source_type, dr.reason,
+            SELECT dr.doc_id, d.title, d.published_at,
+                   CASE
+                       WHEN d.source_type = 'bookmark' THEN COALESCE(
+                           NULLIF((SELECT disc.channel FROM discoveries disc WHERE disc.doc_id = d.id ORDER BY disc.id ASC LIMIT 1), ''),
+                           d.source_type
+                       )
+                       ELSE d.source_type
+                   END AS source_type,
+                   dr.reason,
                    COALESCE(r.display_score, 3) AS score
             FROM daily_recommendations dr
             JOIN documents d ON d.id = dr.doc_id

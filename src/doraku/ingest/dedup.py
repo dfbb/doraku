@@ -37,6 +37,11 @@ _SOURCE_TO_CATEGORY = {
     "web": "web",
     "book": "books",
     "bookmark": "web",
+    "zhihu": "web",
+    "weibo": "web",
+    "x": "web",
+    "youtube": "web",
+    "hackernews": "web",
     "skill_source": "personal/notes",
     "upload": "uploads",
 }
