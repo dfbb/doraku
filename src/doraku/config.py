@@ -104,6 +104,7 @@ class DorakuConfig(BaseModel):
     vault_dir: Path = Field(default_factory=lambda: Path.home() / "doraku-vault")
     runtime_dir: Path = Field(default_factory=lambda: Path.home() / ".local" / "share" / "doraku")
     owner_names: list[str] = Field(default_factory=list)
+    personal_docs_dir: str = ""
     timezone: str = "Asia/Shanghai"
     daily_schedule_hour: int = 7
     daily_schedule_minute: int = 30

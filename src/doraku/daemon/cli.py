@@ -8,7 +8,8 @@ from pathlib import Path
 import uvicorn
 
 from doraku.api.app import create_app
-from doraku.config import load_config
+from doraku.config import DorakuConfig, load_config
+from doraku.daemon.reinit import reinit_workspace
 from doraku.daemon.service import (
     install_service,
     run_doctor,
@@ -21,6 +22,17 @@ from doraku.daemon.service import (
 
 def _repo_root() -> Path:
     return Path(__file__).resolve().parents[3]
+
+
+def _run_reinit_if_requested(cfg: DorakuConfig, *, reinit: bool) -> bool:
+    if not reinit:
+        return True
+    try:
+        reinit_workspace(cfg)
+        return True
+    except RuntimeError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return False
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -39,12 +51,22 @@ def main(argv: list[str] | None = None) -> int:
     serve_p = sub.add_parser("serve", help="Run the Doraku HTTP/SSE daemon in the foreground")
     serve_p.add_argument("--host", default=None, help="Bind host (default from config/env)")
     serve_p.add_argument("--port", type=int, default=None, help="Bind port (default from config/env)")
+    serve_p.add_argument(
+        "--reinit",
+        action="store_true",
+        help="Reset crawled/compiled state before starting (preserves config, cookies, skills, works, viewpoints)",
+    )
 
     svc_p = sub.add_parser("service", help="Manage Linux background daemon service")
     svc_p.add_argument(
         "action",
         choices=["install", "uninstall", "start", "stop", "status", "doctor"],
         help="Service action",
+    )
+    svc_p.add_argument(
+        "--reinit",
+        action="store_true",
+        help="Only valid with `service start`: reset crawled/compiled state before starting service",
     )
 
     cookies_p = sub.add_parser("cookies", help="Manage local Netscape cookie jars in runtime/state/cookies")
@@ -99,9 +121,14 @@ def main(argv: list[str] | None = None) -> int:
             cfg.host = args.host
         if args.port:
             cfg.port = args.port
+        if not _run_reinit_if_requested(cfg, reinit=bool(args.reinit)):
+            return 1
         app = create_app(cfg)
         uvicorn.run(app, host=cfg.host, port=cfg.port, log_level="info")
         return 0
+
+    if args.command == "service" and args.reinit and args.action != "start":
+        parser.error("--reinit is only supported with 'doraku service start'")
 
     ctl_script = _repo_root() / "scripts" / "doraku-ctl.sh"
     if args.action == "install":
@@ -109,6 +136,8 @@ def main(argv: list[str] | None = None) -> int:
     elif args.action == "uninstall":
         res = uninstall_service(cfg)
     elif args.action == "start":
+        if not _run_reinit_if_requested(cfg, reinit=bool(args.reinit)):
+            return 1
         res = start_service(cfg, ctl_script=ctl_script)
     elif args.action == "stop":
         res = stop_service(cfg)

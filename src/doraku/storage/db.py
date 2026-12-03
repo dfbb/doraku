@@ -3,6 +3,7 @@ from __future__ import annotations
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -365,6 +366,65 @@ CREATE VIRTUAL TABLE IF NOT EXISTS search_fts USING fts5(
     body,
     tokenize='trigram'
 );
+
+CREATE TABLE IF NOT EXISTS rss_entries (
+    id TEXT PRIMARY KEY,
+    source_id TEXT NOT NULL,
+    source_name TEXT NOT NULL DEFAULT '',
+    external_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    url TEXT NOT NULL,
+    canonical_url TEXT NOT NULL UNIQUE,
+    author TEXT NOT NULL DEFAULT '',
+    published_at TEXT,
+    summary TEXT NOT NULL DEFAULT '',
+    ingested_doc_id TEXT,
+    status TEXT NOT NULL DEFAULT 'listed',
+    discovered_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_rss_entries_published ON rss_entries(status, published_at DESC, discovered_at DESC);
+
+CREATE TABLE IF NOT EXISTS app_state (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS pipeline_runs (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    status TEXT NOT NULL,
+    config_json TEXT NOT NULL DEFAULT '{}',
+    crawl_total INTEGER NOT NULL DEFAULT 0,
+    crawl_done INTEGER NOT NULL DEFAULT 0,
+    crawl_failed INTEGER NOT NULL DEFAULT 0,
+    compile_total INTEGER NOT NULL DEFAULT 0,
+    compile_done INTEGER NOT NULL DEFAULT 0,
+    compile_failed INTEGER NOT NULL DEFAULT 0,
+    current_stage TEXT NOT NULL DEFAULT '',
+    error_msg TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    started_at TEXT,
+    finished_at TEXT,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS pipeline_checkpoints (
+    run_id TEXT NOT NULL,
+    lane TEXT NOT NULL,
+    stage TEXT NOT NULL,
+    item_key TEXT NOT NULL,
+    source_id TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL,
+    detail_json TEXT NOT NULL DEFAULT '{}',
+    error_msg TEXT NOT NULL DEFAULT '',
+    retry_count INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (run_id, stage, item_key),
+    FOREIGN KEY (run_id) REFERENCES pipeline_runs(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_pipeline_cp_run_lane ON pipeline_checkpoints(run_id, lane, status);
 """
 
 
@@ -488,3 +548,46 @@ class Database:
                         (fts_expr, limit),
                     ).fetchall()
         return [dict(r) for r in rows]
+
+    def get_app_state(self, key: str, default: str = "") -> str:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT value FROM app_state WHERE key = ?",
+                (key,),
+            ).fetchone()
+        if row is None:
+            return default
+        return str(row["value"])
+
+    def set_app_state(self, key: str, value: str) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO app_state(key, value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value = excluded.value,
+                    updated_at = excluded.updated_at
+                """,
+                (key, str(value), now),
+            )
+
+    def is_wizard_completed(self, vault_dir: Path | None = None) -> bool:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT value FROM app_state WHERE key = 'wizard_completed'"
+            ).fetchone()
+            if row is not None:
+                return str(row["value"]).strip() == "1"
+
+            doc_count = conn.execute("SELECT COUNT(*) FROM documents").fetchone()[0]
+
+        has_methodology = (
+            vault_dir is not None
+            and (Path(vault_dir) / "wiki" / "me" / "methodology.md").exists()
+        )
+        if doc_count > 0 or has_methodology:
+            self.set_app_state("wizard_completed", "1")
+            return True
+        return False
