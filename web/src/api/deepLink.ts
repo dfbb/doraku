@@ -1,4 +1,4 @@
-export type RouteKey = "reading" | "wiki" | "studio" | "onboarding";
+export type RouteKey = "reading" | "wiki" | "studio" | "onboarding" | "progress";
 export type WikiSubTab = "pages" | "proposals" | "viewpoints";
 
 export interface DeepLinkTarget {
@@ -13,7 +13,20 @@ export function routeFromPathname(pathname: string): RouteKey {
   if (pathname.startsWith("/wiki")) return "wiki";
   if (pathname.startsWith("/studio")) return "studio";
   if (pathname.startsWith("/onboarding")) return "onboarding";
+  if (pathname.startsWith("/progress")) return "progress";
   return "reading";
+}
+
+export function shouldAutoEnterWizard(
+  wizardCompleted: boolean,
+  initialLink: DeepLinkTarget,
+  pathname: string,
+): boolean {
+  if (wizardCompleted) return false;
+  if (initialLink.docId || initialLink.proposalId) return false;
+  if (initialLink.route === "progress" || pathname.startsWith("/progress")) return false;
+  if (initialLink.wikiTab !== "pages") return false;
+  return true;
 }
 
 export function parseDeepLink(pathname: string, search: string): DeepLinkTarget {
