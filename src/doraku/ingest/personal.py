@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 from typing import Any
@@ -7,6 +8,9 @@ from typing import Any
 from doraku.ingest.dedup import IngestResult, ingest_document
 from doraku.storage.coordinator import StorageCoordinator
 from doraku.storage.markdown import BlockRecord, index_markdown_blocks
+
+_PERSONAL_SUPPORTED_EXTS = frozenset({".md", ".markdown", ".txt", ".pdf", ".epub"})
+_PERSONAL_IGNORED_DIRS = frozenset({"node_modules", "__pycache__"})
 
 _DATE_8_RE = re.compile(r"^(20\d{2})(\d{2})(\d{2})[-_\s]+(.+)$")
 _DATE_6_RE = re.compile(r"^(20\d{2})(\d{2})[-_\s]+(.+)$")
@@ -140,6 +144,71 @@ def _read_text_with_fallback(path: Path) -> str:
         except UnicodeDecodeError:
             continue
     return raw.decode("utf-8", errors="replace")
+
+
+def scan_personal_directory(
+    root_dir: Path,
+    *,
+    max_file_bytes: int = 50 * 1024 * 1024,
+) -> list[dict[str, Any]]:
+    """Recursively scan a read-only personal documents directory without modifying source files."""
+    root = Path(root_dir)
+    if not root.exists():
+        raise FileNotFoundError(f"Personal documents directory does not exist: {root_dir}")
+    if not root.is_dir():
+        raise NotADirectoryError(f"Personal documents path is not a directory: {root_dir}")
+    if not os.access(root, os.R_OK | os.X_OK):
+        raise PermissionError(f"Personal documents directory is not readable: {root_dir}")
+
+    root_resolved = root.resolve(strict=True)
+    discovered: list[dict[str, Any]] = []
+    seen_resolved: set[Path] = set()
+
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = sorted(
+            d for d in dirnames if not d.startswith(".") and d not in _PERSONAL_IGNORED_DIRS
+        )
+        dir_obj = Path(dirpath)
+        for fname in sorted(filenames):
+            if fname.startswith("."):
+                continue
+            ext = Path(fname).suffix.lower()
+            if ext not in _PERSONAL_SUPPORTED_EXTS:
+                continue
+            candidate = dir_obj / fname
+            try:
+                resolved_file = candidate.resolve(strict=True)
+            except OSError:
+                continue
+            if not resolved_file.is_relative_to(root_resolved):
+                continue
+            if not resolved_file.is_file() or resolved_file in seen_resolved:
+                continue
+            try:
+                size_bytes = int(resolved_file.stat().st_size)
+            except OSError:
+                continue
+            if size_bytes > max_file_bytes:
+                continue
+
+            seen_resolved.add(resolved_file)
+            rel_path = candidate.relative_to(root).as_posix()
+            if ext in {".pdf", ".epub"}:
+                source_type = "book"
+            else:
+                source_type = str(extract_filename_metadata(Path(rel_path))["source_type"])
+
+            discovered.append(
+                {
+                    "abs_path": str(resolved_file),
+                    "rel_path": rel_path,
+                    "source_type": source_type,
+                    "size_bytes": size_bytes,
+                }
+            )
+
+    discovered.sort(key=lambda item: item["rel_path"])
+    return discovered
 
 
 def import_personal_file(

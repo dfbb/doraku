@@ -1492,6 +1492,70 @@ def create_bookmark_plugins(
     ]
 
 
+async def localize_and_ingest_bookmark_item(
+    coord: StorageCoordinator,
+    db: Database,
+    plugin: SourcePlugin,
+    item: ItemRef,
+    fetched: FetchedContent,
+) -> IngestResult:
+    """Normalize Markdown, localize remote images, and ingest one fetched bookmark item."""
+    origin_ref = item.url or item.external_id
+    note = str(fetched.metadata.get("collector_note") or item.metadata.get("collector_note") or "")
+    canonical = unwrap_redirect_url(fetched.canonical_url or item.url)
+    raw_body = format_markdown(fetched.body or item.summary or item.title) + "\n"
+    norm_url = canonicalize_url(canonical)
+    target_doc_id = new_id("doc_")
+    if norm_url:
+        with db.connect() as conn:
+            existing_row = conn.execute(
+                "SELECT id FROM documents WHERE canonical_url = ? LIMIT 1",
+                (norm_url,),
+            ).fetchone()
+            if existing_row is not None:
+                target_doc_id = str(existing_row["id"])
+    attachments: list[str] = []
+    if "![" in raw_body:
+        default_referer = {
+            "zhihu": "https://www.zhihu.com/",
+            "weibo": "https://weibo.com/",
+            "x": "https://x.com/",
+        }.get(plugin.plugin_id, "")
+        if isinstance(plugin, BookmarkSourcePlugin):
+            async with plugin._client() as img_client:
+                raw_body, attachments = await localize_markdown_images(
+                    raw_body,
+                    vault_dir=coord.vault_dir,
+                    doc_id=target_doc_id,
+                    client=img_client,
+                    referer=default_referer,
+                )
+        else:
+            async with httpx.AsyncClient(headers={"User-Agent": _USER_AGENT}, timeout=15.0, follow_redirects=True) as img_client:
+                raw_body, attachments = await localize_markdown_images(
+                    raw_body,
+                    vault_dir=coord.vault_dir,
+                    doc_id=target_doc_id,
+                    client=img_client,
+                    referer=default_referer,
+                )
+        raw_body = raw_body.rstrip("\n") + "\n"
+    return ingest_document(
+        coord,
+        title=fetched.title or item.title,
+        body=raw_body,
+        source_type=plugin.plugin_id,
+        channel=plugin.plugin_id,
+        origin_ref=origin_ref,
+        author=fetched.author or item.author,
+        published_at=fetched.published_at or item.published_at,
+        canonical_url=canonical,
+        attachments=attachments,
+        collector_note=note,
+        doc_id_override=target_doc_id,
+    )
+
+
 async def sync_bookmark_source(
     coord: StorageCoordinator,
     db: Database,
@@ -1558,59 +1622,7 @@ async def sync_bookmark_source(
             continue
         if ctx is not None:
             ctx.mark_phase_done(item_key, JobPhase.FETCHED, {"url": fetched.canonical_url or item.url})
-        note = str(fetched.metadata.get("collector_note") or item.metadata.get("collector_note") or "")
-        canonical = unwrap_redirect_url(fetched.canonical_url or item.url)
-        raw_body = format_markdown(fetched.body or item.summary or item.title) + "\n"
-        norm_url = canonicalize_url(canonical)
-        target_doc_id = new_id("doc_")
-        if norm_url:
-            with db.connect() as conn:
-                existing_row = conn.execute(
-                    "SELECT id FROM documents WHERE canonical_url = ? LIMIT 1",
-                    (norm_url,),
-                ).fetchone()
-                if existing_row is not None:
-                    target_doc_id = str(existing_row["id"])
-        attachments: list[str] = []
-        if "![" in raw_body:
-            default_referer = {
-                "zhihu": "https://www.zhihu.com/",
-                "weibo": "https://weibo.com/",
-                "x": "https://x.com/",
-            }.get(plugin.plugin_id, "")
-            if isinstance(plugin, BookmarkSourcePlugin):
-                async with plugin._client() as img_client:
-                    raw_body, attachments = await localize_markdown_images(
-                        raw_body,
-                        vault_dir=coord.vault_dir,
-                        doc_id=target_doc_id,
-                        client=img_client,
-                        referer=default_referer,
-                    )
-            else:
-                async with httpx.AsyncClient(headers={"User-Agent": _USER_AGENT}, timeout=15.0, follow_redirects=True) as img_client:
-                    raw_body, attachments = await localize_markdown_images(
-                        raw_body,
-                        vault_dir=coord.vault_dir,
-                        doc_id=target_doc_id,
-                        client=img_client,
-                        referer=default_referer,
-                    )
-            raw_body = raw_body.rstrip("\n") + "\n"
-        res = ingest_document(
-            coord,
-            title=fetched.title or item.title,
-            body=raw_body,
-            source_type=plugin.plugin_id,
-            channel=plugin.plugin_id,
-            origin_ref=origin_ref,
-            author=fetched.author or item.author,
-            published_at=fetched.published_at or item.published_at,
-            canonical_url=canonical,
-            attachments=attachments,
-            collector_note=note,
-            doc_id_override=target_doc_id,
-        )
+        res = await localize_and_ingest_bookmark_item(coord, db, plugin, item, fetched)
         ingested_ids.append(res.doc_id)
         if ctx is not None:
             ctx.mark_phase_done(item_key, JobPhase.CONVERTED, {"doc_id": res.doc_id})

@@ -105,6 +105,77 @@ def import_opml(db: Database, xml_text: str) -> dict[str, int]:
     return {"added": added, "deduplicated": deduplicated, "total": len(feeds)}
 
 
+def upsert_rss_entries(db: Database, items: list[ItemRef]) -> dict[str, int]:
+    """Index RSS headlines and metadata into rss_entries ONLY (never ingesting full articles)."""
+    if not items:
+        return {"inserted": 0, "updated": 0, "total": 0}
+
+    now = _utc_now_iso()
+    inserted = 0
+    updated = 0
+
+    with db.connect() as conn:
+        source_names = {
+            str(r["id"]): str(r["name"] or "")
+            for r in conn.execute("SELECT id, name FROM sources WHERE plugin_id = 'rss'").fetchall()
+        }
+        existing_canons = {
+            str(r["canonical_url"])
+            for r in conn.execute("SELECT canonical_url FROM rss_entries").fetchall()
+        }
+
+        for item in items:
+            src_id = str(item.source_id or "").strip()
+            src_name = str(item.metadata.get("feed_name") or source_names.get(src_id) or "").strip()
+            raw_url = str(item.url or "").strip()
+            title = str(item.title or raw_url or "Untitled").strip()
+            ext_id = str(item.external_id or raw_url or title).strip()
+            canon = canonicalize_url(raw_url) if raw_url else ""
+            if not canon:
+                canon = f"urn:doraku:rss:{src_id}:{ext_id}"
+
+            if canon in existing_canons:
+                updated += 1
+            else:
+                existing_canons.add(canon)
+                inserted += 1
+
+            conn.execute(
+                """
+                INSERT INTO rss_entries(
+                    id, source_id, source_name, external_id, title, url, canonical_url,
+                    author, published_at, summary, ingested_doc_id, status, discovered_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'listed', ?, ?)
+                ON CONFLICT(canonical_url) DO UPDATE SET
+                    source_id = CASE WHEN excluded.source_id != '' THEN excluded.source_id ELSE rss_entries.source_id END,
+                    source_name = CASE WHEN excluded.source_name != '' THEN excluded.source_name ELSE rss_entries.source_name END,
+                    external_id = excluded.external_id,
+                    title = excluded.title,
+                    url = excluded.url,
+                    author = excluded.author,
+                    published_at = COALESCE(excluded.published_at, rss_entries.published_at),
+                    summary = CASE WHEN excluded.summary != '' THEN excluded.summary ELSE rss_entries.summary END,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    new_id("rss_"),
+                    src_id,
+                    src_name,
+                    ext_id,
+                    title,
+                    raw_url or canon,
+                    canon,
+                    str(item.author or ""),
+                    item.published_at,
+                    str(item.summary or ""),
+                    now,
+                    now,
+                ),
+            )
+
+    return {"inserted": inserted, "updated": updated, "total": len(items)}
+
+
 def _is_audio_url(url: str) -> bool:
     return url.lower().split("?", 1)[0].split("#", 1)[0].endswith(_AUDIO_EXTS)
 
@@ -239,13 +310,14 @@ class RssSourcePlugin:
         cutoff: datetime,
         *,
         respect_cursor: bool = False,
+        all_entries: bool = False,
     ) -> tuple[list[ItemRef], dict[str, Any] | None]:
         url = str(source_row["url"])
         source_id = str(source_row["id"])
         now = _utc_now_iso()
 
         saved_cursor = ""
-        if respect_cursor:
+        if respect_cursor and not all_entries:
             with self.db.connect() as conn:
                 cur_row = conn.execute(
                     "SELECT cursor_value FROM source_cursors WHERE source_id = ?",
@@ -288,15 +360,15 @@ class RssSourcePlugin:
 
         items: list[ItemRef] = []
         for entry in entries:
-            if len(items) >= self.max_per_feed:
+            if not all_entries and len(items) >= self.max_per_feed:
                 break
             link = str(entry.get("link") or "").strip()
             title = str(entry.get("title") or link or "Untitled").strip()
             ext_id = str(entry.get("id") or entry.get("guid") or link or title)
-            if saved_cursor and ext_id == saved_cursor:
+            if not all_entries and saved_cursor and ext_id == saved_cursor:
                 break
             pub_dt = _entry_published_dt(entry)
-            if pub_dt is not None and pub_dt < cutoff:
+            if not all_entries and pub_dt is not None and pub_dt < cutoff:
                 continue
 
             raw_summary = ""
@@ -337,6 +409,7 @@ class RssSourcePlugin:
         cursor: str | None,
         *,
         source_ids: list[str] | None = None,
+        all_entries: bool = False,
     ) -> ListResult:
         with self.db.connect() as conn:
             if source_ids:
@@ -363,7 +436,13 @@ class RssSourcePlugin:
         client = self._client or httpx.AsyncClient(follow_redirects=True, timeout=15.0)
         try:
             tasks = [
-                self._poll_single_feed(client, src, cutoff, respect_cursor=cursor is not None)
+                self._poll_single_feed(
+                    client,
+                    src,
+                    cutoff,
+                    respect_cursor=(cursor is not None) and not all_entries,
+                    all_entries=all_entries,
+                )
                 for src in sources
             ]
             results = await asyncio.gather(*tasks)

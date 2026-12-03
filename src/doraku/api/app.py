@@ -32,17 +32,17 @@ from doraku.api.routers import (
 )
 from doraku.config import DorakuConfig
 from doraku.daemon.jobs import JobContext, JobEventBus, JobPhase, JobRunner
+from doraku.daemon.pipeline import PipelineOrchestrator, call_rss_list_all
 from doraku.daemon.scheduler import DaemonScheduler
 from doraku.ingest.agent_reach_login import AgentReachLoginService
 from doraku.ingest.cookies import SUPPORTED_COOKIE_PLATFORMS, CookieStore
-from doraku.ingest.dedup import ingest_document
 from doraku.ingest.plugins.base import AgentReachAdapter
 from doraku.ingest.plugins.bookmarks import create_bookmark_plugins, sync_bookmark_source
-from doraku.ingest.plugins.rss import RssSourcePlugin
+from doraku.ingest.plugins.rss import RssSourcePlugin, upsert_rss_entries
 from doraku.ingest.search import ActiveSearchPlugin, run_active_search
 from doraku.llm.cold_start import run_cold_start_synthesis
 from doraku.llm.proposals import generate_proposals_for_documents
-from doraku.llm.rating import rate_document, screen_rss_items
+from doraku.llm.rating import rate_document
 from doraku.llm.recommend import build_today_recommendations
 from doraku.llm.router import LLMRouter
 from doraku.llm.search_queries import SearchQueryPlan
@@ -51,7 +51,6 @@ from doraku.observability.logger import StructuredLogger
 from doraku.plugins.registry import PluginRegistry
 from doraku.storage.coordinator import StorageCoordinator
 from doraku.storage.db import Database
-from doraku.storage.markdown import parse_markdown_file
 
 _TOKEN_META_RE = re.compile(
     r'(<meta\s+name=["\']doraku-token["\']\s+content=["\'])[^"\']*(["\'])',
@@ -73,7 +72,12 @@ def _default_pi_factory(cfg: DorakuConfig, logger: StructuredLogger) -> Callable
 
 def _register_job_handlers(container: DorakuContainer) -> None:
     async def handle_onboarding_cold_start(ctx: JobContext) -> dict[str, Any]:
-        ctx.update_progress(1, 3, "Generating personal drafts from self blocks")
+        ctx.update_progress(1, 3, "Polling initial RSS headlines")
+        async with container.crawl_lock:
+            rss_res = await call_rss_list_all(container.rss_plugin, cursor=None)
+            rss_stats = upsert_rss_entries(container.db, rss_res.items)
+
+        ctx.update_progress(2, 3, "Generating personal drafts from self blocks")
         with container.db.connect() as conn:
             self_block_count = int(
                 conn.execute(
@@ -106,114 +110,33 @@ def _register_job_handlers(container: DorakuContainer) -> None:
             )
             container.logger.log("INFO", "daemon.onboarding", notice, job_id=ctx.job_id)
         drafts = await run_cold_start_synthesis(container.coord, container.llm_router)
-
-        ctx.update_progress(2, 3, "Polling and screening initial RSS candidates")
-        rss_res = await container.rss_plugin.list_new_items(cursor=None)
-        candidates = rss_res.items[:300]
-        focus_path = drafts["focus"]
-        focus_text = parse_markdown_file(focus_path).body if focus_path.exists() else ""
-        selected_items = (
-            await screen_rss_items(candidates, container.llm_router, focus_text, max_selected=40)
-            if candidates
-            else []
-        )
-        ingested_ids: list[str] = []
-        for item in selected_items[:20]:
-            fetched = await container.rss_plugin.fetch_item_content(item)
-            if fetched.outcome.value == "content_fetch_failed":
-                continue
-            r = ingest_document(
-                container.coord,
-                title=fetched.title or item.title,
-                body=fetched.body or item.summary or item.title,
-                source_type="rss",
-                channel="rss",
-                origin_ref=item.source_id or item.url,
-                author=fetched.author or item.author,
-                published_at=fetched.published_at or item.published_at,
-                canonical_url=fetched.canonical_url or item.url,
-            )
-            ingested_ids.append(r.doc_id)
-            await rate_document(container.coord, container.llm_router, r.doc_id)
         ctx.update_progress(3, 3, "Cold start complete")
         return {
             "drafts": {k: str(v) for k, v in drafts.items()},
             "personal_docs_found": self_doc_count,
             "self_blocks_found": self_block_count,
             "notice": notice,
-            "rss_discovered": len(candidates),
-            "rss_selected": len(selected_items),
-            "rss_ingested": len(ingested_ids),
+            "rss_discovered": len(rss_res.items),
+            "rss_indexed": rss_stats["inserted"] + rss_stats["updated"],
+            "rss_ingested": 0,
         }
 
     async def handle_daily_rss(ctx: JobContext) -> dict[str, Any]:
-        import json as _json
-
         source_id_filter = str(ctx.payload.get("source_id") or "").strip()
-        source_ids = [source_id_filter] if source_id_filter else None
-        list_res = await container.rss_plugin.list_new_items(cursor="existing", source_ids=source_ids)
+        source_ids = [source_id_filter] if source_id_filter and source_id_filter != "rss" else None
+        async with container.crawl_lock:
+            list_res = await call_rss_list_all(container.rss_plugin, cursor=None, source_ids=source_ids)
+            stats = upsert_rss_entries(container.db, list_res.items)
         total = len(list_res.items)
-        ingested_ids: list[str] = []
-        source_first_ext: dict[str, str] = {}
-        source_failed: set[str] = set()
-
-        for idx, item in enumerate(list_res.items, start=1):
-            if item.source_id and item.source_id not in source_first_ext:
-                source_first_ext[item.source_id] = item.external_id
-            item_key = item.external_id
-            if ctx.is_phase_done(item_key, JobPhase.CONVERTED):
-                continue
-
-            if not ctx.is_phase_done(item_key, JobPhase.FETCHED):
-                fetched = await container.rss_plugin.fetch_item_content(item)
-                if fetched.outcome.value == "content_fetch_failed":
-                    ctx.mark_item_retry_pending(item_key, JobPhase.FETCHED, fetched.error)
-                    if item.source_id:
-                        source_failed.add(item.source_id)
-                    continue
-                fetched_payload = {
-                    "title": fetched.title or item.title,
-                    "body": fetched.body or item.summary or item.title,
-                    "author": fetched.author or item.author,
-                    "published_at": fetched.published_at or item.published_at,
-                    "canonical_url": fetched.canonical_url or item.url,
-                }
-                ctx.mark_phase_done(item_key, JobPhase.FETCHED, fetched_payload)
-            else:
-                with container.db.connect() as conn:
-                    row = conn.execute(
-                        "SELECT detail_json FROM job_items WHERE job_id = ? AND item_key = ? AND phase = ?",
-                        (ctx.job_id, item_key, JobPhase.FETCHED.value),
-                    ).fetchone()
-                cached_detail = _json.loads(str(row["detail_json"])) if row and row["detail_json"] else {}
-                fetched_payload = {
-                    "title": cached_detail.get("title") or item.title,
-                    "body": cached_detail.get("body") or item.summary or item.title,
-                    "author": cached_detail.get("author") or item.author,
-                    "published_at": cached_detail.get("published_at") or item.published_at,
-                    "canonical_url": cached_detail.get("canonical_url") or item.url,
-                }
-
-            res = ingest_document(
-                container.coord,
-                title=str(fetched_payload["title"]),
-                body=str(fetched_payload["body"]),
-                source_type="rss",
-                channel="rss",
-                origin_ref=item.source_id or item.url,
-                author=str(fetched_payload["author"] or ""),
-                published_at=fetched_payload["published_at"],
-                canonical_url=str(fetched_payload["canonical_url"] or ""),
-            )
-            ctx.mark_phase_done(item_key, JobPhase.CONVERTED, {"doc_id": res.doc_id})
-            ingested_ids.append(res.doc_id)
-            ctx.update_progress(idx, total, f"Synced {idx}/{total}")
-
-        for src_id, first_ext in source_first_ext.items():
-            if src_id not in source_failed:
-                container.rss_plugin.commit_source_cursor(src_id, first_ext)
-
-        return {"outcome": list_res.outcome.value, "ingested": len(ingested_ids), "errors": len(list_res.errors)}
+        ctx.update_progress(total, total, f"Indexed {total} RSS headlines")
+        return {
+            "outcome": list_res.outcome.value,
+            "indexed": total,
+            "inserted": stats["inserted"],
+            "updated": stats["updated"],
+            "ingested": 0,
+            "errors": len(list_res.errors),
+        }
 
     async def handle_daily_digest(ctx: JobContext) -> dict[str, Any]:
         container.coord.reconcile_external_edits()
@@ -248,13 +171,14 @@ def _register_job_handlers(container: DorakuContainer) -> None:
     async def handle_daily_bookmarks(ctx: JobContext) -> dict[str, Any]:
         results: dict[str, Any] = {}
         enabled_map = {p["plugin_id"]: p["enabled"] for p in container.registry.list_plugins()}
-        for pid in SUPPORTED_COOKIE_PLATFORMS:
-            if not enabled_map.get(pid, False):
-                continue
-            plugin = container.registry.get_source(pid)
-            if plugin is None:
-                continue
-            results[pid] = await sync_bookmark_source(container.coord, container.db, plugin, ctx=ctx)
+        async with container.crawl_lock:
+            for pid in SUPPORTED_COOKIE_PLATFORMS:
+                if not enabled_map.get(pid, False):
+                    continue
+                plugin = container.registry.get_source(pid)
+                if plugin is None:
+                    continue
+                results[pid] = await sync_bookmark_source(container.coord, container.db, plugin, ctx=ctx)
         return {"platforms": results, "synced_count": sum(int(v.get("ingested", 0)) for v in results.values())}
 
     async def handle_active_search(ctx: JobContext) -> dict[str, Any]:
@@ -292,7 +216,8 @@ def _register_job_handlers(container: DorakuContainer) -> None:
         if source_id in SUPPORTED_COOKIE_PLATFORMS:
             plugin = container.registry.get_source(source_id)
             if plugin is not None:
-                return await sync_bookmark_source(container.coord, container.db, plugin, ctx=ctx)
+                async with container.crawl_lock:
+                    return await sync_bookmark_source(container.coord, container.db, plugin, ctx=ctx)
         return await handle_daily_rss(ctx)
 
     container.runner.register_handler("onboarding_cold_start", handle_onboarding_cold_start)
@@ -369,6 +294,18 @@ def create_app(
         cookie_store,
         logger,
     )
+    crawl_lock = asyncio.Lock()
+    pipeline = PipelineOrchestrator(
+        db,
+        coord,
+        logger,
+        event_bus,
+        registry,
+        rss_plugin,
+        resolved_router,
+        crawl_lock=crawl_lock,
+        timezone_name=cfg.timezone,
+    )
     container = DorakuContainer(
         cfg=cfg,
         db=db,
@@ -385,6 +322,8 @@ def create_app(
         work_service=work_service,
         chat_service=chat_service,
         agent_reach_login=agent_reach_login,
+        crawl_lock=crawl_lock,
+        pipeline=pipeline,
     )
     _register_job_handlers(container)
 
@@ -413,8 +352,19 @@ def create_app(
         registry.register_widget("today_reading", "Today Reading Widget", stage="M3")
         registry.register_widget("pending_proposals", "Pending Proposals Widget", stage="M3")
 
-        runner.recover_interrupted_jobs()
+        recovered_jobs = runner.recover_interrupted_jobs()
+        recovered_runs = pipeline.recover_interrupted_runs()
         scheduler.seed_default_schedules()
+
+        startup_tasks: list[asyncio.Task[Any]] = []
+        with db.connect() as conn:
+            has_queued_jobs = (
+                conn.execute("SELECT 1 FROM jobs WHERE status = 'queued' LIMIT 1").fetchone() is not None
+            )
+        if recovered_jobs > 0 or has_queued_jobs:
+            startup_tasks.append(asyncio.create_task(runner.run_until_idle()))
+        if recovered_runs > 0 or pipeline.has_unfinished_runs():
+            startup_tasks.append(pipeline.schedule_startup_resume())
 
         bg_task: asyncio.Task[None] | None = None
         if enable_scheduler_loop:
@@ -437,6 +387,12 @@ def create_app(
                 bg_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await bg_task
+            for task in startup_tasks:
+                if not task.done():
+                    task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+            await pipeline.shutdown()
             await agent_reach_login.close()
             if acquire_lock:
                 coord.release_process_lock()

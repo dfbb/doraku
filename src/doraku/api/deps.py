@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 from typing import Any
 
@@ -9,6 +10,7 @@ from doraku.agent.chat import ChatService
 from doraku.agent.works import WorkService
 from doraku.config import DorakuConfig
 from doraku.daemon.jobs import JobEventBus, JobRunner
+from doraku.daemon.pipeline import PipelineOrchestrator
 from doraku.daemon.scheduler import DaemonScheduler
 from doraku.ingest.agent_reach_login import AgentReachLoginService
 from doraku.ingest.cookies import CookieStore
@@ -38,6 +40,8 @@ class DorakuContainer:
     work_service: WorkService
     chat_service: ChatService
     agent_reach_login: AgentReachLoginService
+    crawl_lock: asyncio.Lock
+    pipeline: PipelineOrchestrator
     session_token: str = ""
     extra: dict[str, Any] | None = None
 

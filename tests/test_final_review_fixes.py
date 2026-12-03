@@ -430,13 +430,24 @@ async def test_i3_cold_start_screens_before_ingesting_and_fetches_selected_conte
 
         c.rss_plugin.list_new_items = _fake_list_new_items
         c.rss_plugin.fetch_item_content = _fake_fetch
+
+        # screen_rss_items unit helper still screens candidates in memory
+        from doraku.llm.rating import screen_rss_items
+
+        listed = await _fake_list_new_items()
+        screened = await screen_rss_items(listed.items, _FakeRouter(), "AI 工程", max_selected=5)
+        assert [it.external_id for it in screened] == ["item_2"]
+
+        # onboarding_cold_start obeys RSS headline-only policy: indexes into rss_entries, never fetches bodies or writes documents
         c.runner.enqueue("onboarding_cold_start", {})
         await c.runner.run_until_idle()
 
-        assert fetched_urls == ["https://ex.com/2"]
+        assert fetched_urls == []
         with c.db.connect() as conn:
             rss_docs = conn.execute("SELECT title FROM documents WHERE source_type = 'rss'").fetchall()
-        assert [r["title"] for r in rss_docs] == ["Signal 2"]
+            rss_entries = conn.execute("SELECT title FROM rss_entries ORDER BY external_id").fetchall()
+        assert rss_docs == []
+        assert [r["title"] for r in rss_entries] == ["Noise 1", "Signal 2", "Noise 3"]
 
 
 def test_i4_reconcile_external_edits_preserves_fts_scope_and_syncs_viewpoints(tmp_path: Path):
