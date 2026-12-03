@@ -396,3 +396,43 @@ async def test_stage_a_reports_chunk_and_reduce_progress(tmp_path: Path):
     # Progress done is monotonically non-decreasing
     done_seq = [e[0] for e in events]
     assert done_seq == sorted(done_seq)
+
+
+@pytest.mark.asyncio
+async def test_stage_a_repairs_unresolved_block_anchor_and_drops_bogus_doc_citation(tmp_path: Path):
+    coord = _make_coord(tmp_path)
+    body = "张涛：开场提问。\n\n方汉：第一条长期原则。\n\n张涛：追问。\n\n方汉：第二条复盘方法。"
+    blocks = parse_interview_blocks(body, owner_names=["方汉"])
+    res = ingest_document(
+        coord,
+        title="访谈记录",
+        body=body,
+        source_type="personal_interview",
+        channel="personal_interview",
+        origin_ref="caifang/interview.md",
+        is_self=True,
+        blocks=blocks,
+    )
+    self_block_ids = [b.block_id for b in blocks if b.speaker_role == "self"]
+    assert len(self_block_ids) >= 2
+    last_self_block = self_block_ids[-1]
+
+    class HallucinatingAnchorRouter:
+        async def complete_json(self, prompt: str, schema_model: Any, **kwargs: Any) -> Any:
+            if schema_model is SelfMapExtract:
+                return SelfMapExtract(methods=["长期原则"], worldview_points=["技术演进"], focus_topics=[])
+            if schema_model is PersonalCoreOutput:
+                return PersonalCoreOutput(
+                    methodology_md=f"# 我的方法论\n\n核心方法论依据 [[{res.doc_id}@v1#p91]]。\n",
+                    worldview_md="# 我的世界观\n\n判断依据（[[doc_nonexistent@v1#p01]]）。\n",
+                )
+            raise AssertionError(f"Unexpected schema {schema_model}")
+
+    drafts = await synthesize_personal_core_drafts(coord, HallucinatingAnchorRouter())  # type: ignore[arg-type]
+    meth_body = parse_markdown_file(drafts["methodology"]).body
+    wv_body = parse_markdown_file(drafts["worldview"]).body
+    assert f"[[{res.doc_id}@v1#{last_self_block}]]" in meth_body
+    assert "#p91" not in meth_body
+    assert "doc_nonexistent" not in wv_body
+    assert coord.validate_citations(meth_body) == [f"{res.doc_id}@v1#{last_self_block}"]
+    assert coord.validate_citations(wv_body) == []

@@ -175,6 +175,7 @@ async def compile_single_topic(
         "事实清单：\n" + "\n".join(f"- {f}" for f in topic_facts)
     )
     compiled = await router.complete_json(compile_prompt, TopicCompileOutput, model_alias="batch")
+    safe_body_md, _ = coord.sanitize_citations(compiled.body_md)
     now_iso = datetime.now(timezone.utc).isoformat()
     coord.save_wiki_page(
         existing_rel,
@@ -185,7 +186,7 @@ async def compile_single_topic(
             "status": "active",
             "updated_at": now_iso,
         },
-        compiled.body_md,
+        safe_body_md,
         validate_refs=True,
         log_event=("compile", compiled.title),
     )

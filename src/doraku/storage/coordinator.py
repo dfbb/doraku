@@ -192,6 +192,103 @@ class StorageCoordinator:
             raise CitationValidationError(f"Unresolved citations: {', '.join(missing)}")
         return valid
 
+    def sanitize_citations(self, text: str) -> tuple[str, list[str]]:
+        """Repair or drop unresolved [[doc_id@vN#anchor]] citations produced by LLMs."""
+        if not text or "[[" not in text:
+            return text, []
+
+        actions: list[str] = []
+        block_cache: dict[tuple[str, int], list[tuple[str, str, str | None]]] = {}
+        latest_ver_cache: dict[str, int | None] = {}
+
+        def _parse_block_num(bid: str) -> int | None:
+            m = re.match(r"^[A-Za-z]+(\d+)$", bid.strip())
+            return int(m.group(1)) if m else None
+
+        with self.db.connect() as conn:
+            def _get_blocks(doc_id: str, version: int) -> list[tuple[str, str, str | None]]:
+                key = (doc_id, version)
+                if key not in block_cache:
+                    ver_exists = conn.execute(
+                        "SELECT 1 FROM document_versions WHERE doc_id = ? AND version = ?",
+                        (doc_id, version),
+                    ).fetchone()
+                    if not ver_exists:
+                        block_cache[key] = []
+                    else:
+                        rows = conn.execute(
+                            """
+                            SELECT block_id, COALESCE(timestamp, '') AS ts, speaker_role
+                            FROM doc_blocks
+                            WHERE doc_id = ? AND version = ?
+                            ORDER BY start_line ASC, rowid ASC
+                            """,
+                            (doc_id, version),
+                        ).fetchall()
+                        block_cache[key] = [(str(r["block_id"]), str(r["ts"]), r["speaker_role"]) for r in rows]
+                return block_cache[key]
+
+            def _get_latest_version(doc_id: str) -> int | None:
+                if doc_id not in latest_ver_cache:
+                    row = conn.execute(
+                        "SELECT MAX(version) AS v FROM document_versions WHERE doc_id = ?",
+                        (doc_id,),
+                    ).fetchone()
+                    latest_ver_cache[doc_id] = int(row["v"]) if row and row["v"] is not None else None
+                return latest_ver_cache[doc_id]
+
+            def _pick_nearest_block(
+                blocks: list[tuple[str, str, str | None]],
+                anchor: str,
+            ) -> str:
+                target_num = _parse_block_num(anchor)
+                self_blocks = [b for b in blocks if b[2] == "self"]
+                pool = self_blocks or blocks
+                if target_num is not None:
+                    numbered: list[tuple[int, int, str]] = []
+                    for idx, b in enumerate(pool):
+                        bnum = _parse_block_num(b[0])
+                        if bnum is not None:
+                            numbered.append((abs(bnum - target_num), idx, b[0]))
+                    if numbered:
+                        numbered.sort(key=lambda x: (x[0], x[1]))
+                        return numbered[0][2]
+                return pool[0][0]
+
+            def _replace(match: re.Match[str]) -> str:
+                doc_id = match.group("doc_id")
+                version = int(match.group("version"))
+                anchor = match.group("anchor")
+                ref_label = f"{doc_id}@v{version}#{anchor}"
+
+                blocks = _get_blocks(doc_id, version)
+                for bid, ts, _ in blocks:
+                    if bid == anchor or (anchor.startswith("t=") and ts and ts == anchor[2:]):
+                        return match.group(0)
+
+                if blocks:
+                    fixed_anchor = _pick_nearest_block(blocks, anchor)
+                    actions.append(f"repaired:{ref_label}->{doc_id}@v{version}#{fixed_anchor}")
+                    return f"[[{doc_id}@v{version}#{fixed_anchor}]]"
+
+                latest_v = _get_latest_version(doc_id)
+                if latest_v is not None and latest_v != version:
+                    latest_blocks = _get_blocks(doc_id, latest_v)
+                    if latest_blocks:
+                        fixed_anchor = _pick_nearest_block(latest_blocks, anchor)
+                        actions.append(f"repaired:{ref_label}->{doc_id}@v{latest_v}#{fixed_anchor}")
+                        return f"[[{doc_id}@v{latest_v}#{fixed_anchor}]]"
+
+                actions.append(f"dropped:{ref_label}")
+                return ""
+
+            cleaned = CITATION_RE.sub(_replace, text)
+
+        if actions:
+            cleaned = re.sub(r"[（(]\s*[,，;；、\s]*[）)]", "", cleaned)
+            cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+        return cleaned, actions
+
     def save_raw_document(
         self,
         doc_id: str,

@@ -53,6 +53,28 @@ export interface PipelineCheckpoint {
   updated_at: string;
 }
 
+export interface CompileLlmTelemetry {
+  model: string;
+  tps: number;
+  avg_tps: number;
+  run_prompt_tokens: number;
+  run_completion_tokens: number;
+  run_total_tokens: number;
+  run_calls: number;
+  history_prompt_tokens: number;
+  history_completion_tokens: number;
+  history_total_tokens: number;
+  history_calls: number;
+}
+
+export function formatTokenCount(raw: number | null | undefined): string {
+  const n = typeof raw === "number" && Number.isFinite(raw) ? Math.max(0, Math.round(raw)) : 0;
+  if (n >= 1_000_000) {
+    return `${(n / 1_000_000).toFixed(2)}M`;
+  }
+  return n.toLocaleString("en-US");
+}
+
 export interface PipelineStatusResponse {
   run_id: string | null;
   kind: string;
@@ -94,6 +116,7 @@ export interface PipelineStatusResponse {
     topics_done: number;
     topics_total: number;
     topics_failed: number;
+    llm?: CompileLlmTelemetry;
   };
   checkpoints: PipelineCheckpoint[];
   failed_items: PipelineCheckpoint[];
@@ -474,6 +497,7 @@ export function ProgressPage({ onNavigateOnboarding, onNavigateReading }: Progre
   const focusFailed = data?.compile.focus_failed ?? 0;
   const focusTotal = data?.compile.focus_total ?? 0;
   const focusRunning = Boolean(data?.compile.focus_running);
+  const llmTelemetry = data?.compile.llm;
   const crawlActive = Boolean(
     data?.status === "running" &&
       (data.crawl.discovering.length > 0 ||
@@ -714,6 +738,54 @@ export function ProgressPage({ onNavigateOnboarding, onNavigateReading }: Progre
             active={compileRunning}
             label="编译总进度"
           />
+
+          <div className="llm-telemetry-grid tabular" aria-label="模型与 Token 实时统计">
+            <div className="llm-metric-card">
+              <span className="llm-metric-label">当前模型</span>
+              <span className="llm-metric-value" title={llmTelemetry?.model || "—"}>
+                {llmTelemetry?.model || "—"}
+              </span>
+            </div>
+            <div className="llm-metric-card">
+              <span className="llm-metric-label">实时速度 (TPS)</span>
+              <span
+                className="llm-metric-value"
+                title={
+                  llmTelemetry && llmTelemetry.avg_tps > 0
+                    ? `本次平均 ${llmTelemetry.avg_tps.toFixed(1)} tok/s`
+                    : undefined
+                }
+              >
+                {llmTelemetry && llmTelemetry.tps > 0 ? `${llmTelemetry.tps.toFixed(1)} tok/s` : "—"}
+              </span>
+            </div>
+            <div className="llm-metric-card">
+              <span className="llm-metric-label">本次编译消耗</span>
+              <span
+                className="llm-metric-value"
+                title={`输入 ${(llmTelemetry?.run_prompt_tokens ?? 0).toLocaleString("en-US")} / 输出 ${(llmTelemetry?.run_completion_tokens ?? 0).toLocaleString("en-US")} tokens`}
+              >
+                {formatTokenCount(llmTelemetry?.run_total_tokens)} tokens
+              </span>
+              {(llmTelemetry?.run_total_tokens ?? 0) > 0 && (
+                <span className="llm-metric-sub">
+                  入 {formatTokenCount(llmTelemetry?.run_prompt_tokens)} / 出 {formatTokenCount(llmTelemetry?.run_completion_tokens)}
+                </span>
+              )}
+            </div>
+            <div className="llm-metric-card">
+              <span className="llm-metric-label">历史总计消耗</span>
+              <span
+                className="llm-metric-value"
+                title={`累计 ${llmTelemetry?.history_calls ?? 0} 次调用 · 总计 ${(llmTelemetry?.history_total_tokens ?? 0).toLocaleString("en-US")} tokens`}
+              >
+                {formatTokenCount(llmTelemetry?.history_total_tokens)} tokens
+              </span>
+              {(llmTelemetry?.history_calls ?? 0) > 0 && (
+                <span className="llm-metric-sub">累计 {llmTelemetry?.history_calls} 次调用</span>
+              )}
+            </div>
+          </div>
 
           <div className="mini-bars-list">
             <div className="mini-bar-row">

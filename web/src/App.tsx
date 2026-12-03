@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { apiClient } from "./api/client";
 import {
   parseDeepLink,
@@ -16,6 +16,13 @@ import { ProgressPage } from "./pages/ProgressPage";
 import { StudioPage } from "./pages/StudioPage";
 import { TodayReadingPage } from "./pages/TodayReadingPage";
 import { WikiWorkspacePage } from "./pages/WikiWorkspacePage";
+import {
+  applyDisplayPreferences,
+  loadFontSize,
+  loadThemeMode,
+  type FontSizeOption,
+  type ThemeMode,
+} from "./styles/preferences";
 
 interface HealthSummary {
   status: string;
@@ -39,6 +46,32 @@ export function App() {
   const [wikiProposalTarget, setWikiProposalTarget] = useState<string | null>(initialLink.proposalId);
   const [wikiPageTarget, setWikiPageTarget] = useState<string | null>(null);
   const [discussSeed, setDiscussSeed] = useState<{ docId: string; title: string } | null>(null);
+  const [fontSize, setFontSize] = useState<FontSizeOption>(() => loadFontSize());
+  const [themeMode, setThemeMode] = useState<ThemeMode>(() => loadThemeMode());
+  const [fontMenuOpen, setFontMenuOpen] = useState(false);
+  const fontMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    applyDisplayPreferences(fontSize, themeMode);
+  }, [fontSize, themeMode]);
+
+  useEffect(() => {
+    if (!fontMenuOpen) return;
+    const onPointerDown = (ev: MouseEvent) => {
+      if (fontMenuRef.current && !fontMenuRef.current.contains(ev.target as Node)) {
+        setFontMenuOpen(false);
+      }
+    };
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") setFontMenuOpen(false);
+    };
+    window.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [fontMenuOpen]);
 
   function navigate(next: RouteKey) {
     setRoute(next);
@@ -157,6 +190,75 @@ export function App() {
           )}
           <button type="button" className="btn-subtle" onClick={() => setDrawerOpen(true)}>
             任务与日志
+          </button>
+
+          <div className="font-menu-wrap" ref={fontMenuRef}>
+            <button
+              type="button"
+              className="icon-btn"
+              aria-label="字体大小"
+              aria-haspopup="menu"
+              aria-expanded={fontMenuOpen}
+              title="切换字体大小（大 / 中 / 小）"
+              onClick={() => setFontMenuOpen((v) => !v)}
+            >
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M4 19L9.5 5L15 19" />
+                <path d="M6.2 14h6.6" />
+                <path d="M16.5 11.5c.8-.9 2.7-1.1 3.5.1.5.7.5 2 .5 3.4v4" />
+                <path d="M20.5 15.2c-1.8-.1-4 .3-4 2.1 0 1.2 1 1.8 2.1 1.8 1 0 1.7-.5 1.9-1.2" />
+              </svg>
+            </button>
+            {fontMenuOpen && (
+              <div className="font-menu" role="menu" aria-label="选择字体风格">
+                {(
+                  [
+                    ["large", "大", "大号舒适阅读"],
+                    ["medium", "中", "标准清晰字号"],
+                    ["small", "小", "紧凑原版字号"],
+                  ] as const
+                ).map(([sizeKey, label, desc]) => (
+                  <button
+                    key={sizeKey}
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={fontSize === sizeKey}
+                    className="font-menu-item"
+                    data-active={fontSize === sizeKey ? "true" : "false"}
+                    onClick={() => {
+                      setFontSize(sizeKey);
+                      setFontMenuOpen(false);
+                    }}
+                  >
+                    <span className="font-menu-item-main">
+                      <span className="font-menu-sample" data-sample={sizeKey}>Aa</span>
+                      <span>{label}</span>
+                      <span className="font-menu-desc">{desc}</span>
+                    </span>
+                    {fontSize === sizeKey && <span aria-hidden="true">✓</span>}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label={themeMode === "dark" ? "切换浅色主题" : "切换深色主题"}
+            title={themeMode === "dark" ? "当前深色主题，点击切换浅色" : "当前浅色主题，点击切换深色"}
+            onClick={() => setThemeMode((prev) => (prev === "dark" ? "light" : "dark"))}
+          >
+            {themeMode === "dark" ? (
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="4.5" />
+                <path d="M12 2.5v2.2M12 19.3v2.2M4.9 4.9l1.6 1.6M17.5 17.5l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.9 19.1l1.6-1.6M17.5 6.5l1.6-1.6" />
+              </svg>
+            ) : (
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M20.2 14.8A8.5 8.5 0 0 1 9.2 3.8a8.5 8.5 0 1 0 11 11z" />
+              </svg>
+            )}
           </button>
         </div>
       </header>

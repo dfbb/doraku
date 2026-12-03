@@ -252,7 +252,7 @@ def create_app(
         daily_minute=cfg.daily_schedule_minute,
     )
     registry = PluginRegistry(db)
-    resolved_router = llm_router or LLMRouter(cfg, cfg.runtime_dir, logger)
+    resolved_router = llm_router or LLMRouter(cfg, cfg.runtime_dir, logger, db=db)
     rss_plugin = RssSourcePlugin(db, logger)
     cookie_fallback_env = os.environ.get("DORAKU_COOKIE_FILE", "").strip()
     cookie_store = CookieStore(

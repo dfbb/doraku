@@ -1411,3 +1411,78 @@ async def test_stage_a_methodology_worldview_reports_live_compile_progress(tmp_p
     assert final["compile"]["percent"] == 100.0
     assert final["compile"]["running"] is False
 
+
+@pytest.mark.asyncio
+async def test_llm_router_usage_persists_model_tps_run_and_history_tokens(tmp_path: Path):
+    import httpx
+    from doraku.llm.router import LLMRouter
+
+    cfg, db, coord, logger, bus, registry, rss_plugin = _make_env(tmp_path)
+    (cfg.runtime_dir / "env").mkdir(parents=True, exist_ok=True)
+    (cfg.runtime_dir / "env" / "secrets.env").write_text("DEEPSEEK_TOKEN=sk-test-token\n", encoding="utf-8")
+
+    # Seed historical usage from a previous run
+    now = datetime.now(timezone.utc).isoformat()
+    with db.connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO llm_usage(
+                run_id, stage, model, schema_name,
+                prompt_tokens, completion_tokens, total_tokens,
+                duration_ms, tps, created_at
+            ) VALUES ('run_old', 'draft_me_core', 'deepseek-chat', 'SelfMapExtract', 3500, 1500, 5000, 10000, 150.0, ?)
+            """,
+            (now,),
+        )
+
+    pdir = tmp_path / "personal_tokens"
+    (pdir / "think").mkdir(parents=True)
+    (pdir / "think" / "note.md").write_text("# 原则\n\n长期复盘与数据验证。\n", encoding="utf-8")
+
+    call_idx = 0
+
+    def _mock_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal call_idx
+        call_idx += 1
+        payload = json.loads(request.content.decode("utf-8"))
+        sys_msg = payload["messages"][0]["content"]
+        if "PersonalCoreOutput" in sys_msg or "methodology_md" in sys_msg:
+            content = json.dumps(
+                {
+                    "methodology_md": "# 我的方法论\n\n坚持数据验证。\n",
+                    "worldview_md": "# 我的世界观\n\n重视技术周期。\n",
+                },
+                ensure_ascii=False,
+            )
+            usage = {"prompt_tokens": 800, "completion_tokens": 300, "total_tokens": 1100}
+        else:
+            content = json.dumps(
+                {"methods": ["数据验证"], "worldview_points": ["技术周期"], "focus_topics": []},
+                ensure_ascii=False,
+            )
+            usage = {"prompt_tokens": 600, "completion_tokens": 200, "total_tokens": 800}
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": content}, "finish_reason": "stop"}],
+                "usage": usage,
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_mock_handler)) as mock_client:
+        real_router = LLMRouter(cfg, cfg.runtime_dir, logger, db=db, client=mock_client)
+        orch = PipelineOrchestrator(db, coord, logger, bus, registry, rss_plugin, real_router, crawl_lock=asyncio.Lock())
+        run_id = orch.start_personal_import(pdir, owner_names=["方汉"])
+        final = await orch.wait_for_run(run_id)
+
+    llm = final["compile"]["llm"]
+    assert llm["model"] == cfg.batch_model.llm_model
+    assert llm["tps"] > 0
+    assert llm["avg_tps"] > 0
+    assert llm["run_calls"] == 2
+    assert llm["run_prompt_tokens"] == 1400
+    assert llm["run_completion_tokens"] == 500
+    assert llm["run_total_tokens"] == 1900
+    assert llm["history_calls"] == 3
+    assert llm["history_total_tokens"] == 6900
+

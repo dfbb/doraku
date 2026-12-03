@@ -27,6 +27,7 @@ from doraku.llm.cold_start import (
 from doraku.llm.proposals import generate_proposals_for_documents
 from doraku.llm.rating import rate_document
 from doraku.llm.recommend import build_today_recommendations
+from doraku.llm.router import bind_llm_usage_context
 from doraku.llm.wiki_compiler import (
     _safe_topic_slug,
     compile_single_topic,
@@ -133,6 +134,105 @@ class PipelineOrchestrator:
         self._active_resume_tasks: set[asyncio.Task[Any]] = set()
         self._stage_a_events: dict[str, asyncio.Event] = {}
         self._last_progress_emit: dict[str, float] = {}
+        if hasattr(self.llm_router, "add_usage_listener"):
+            self.llm_router.add_usage_listener(self._on_llm_usage_event)
+
+    def _on_llm_usage_event(self, event: dict[str, Any]) -> None:
+        run_id = str(event.get("run_id") or "").strip()
+        if not run_id:
+            return
+        try:
+            self._sync_run_counters(run_id, force_emit=True)
+        except Exception:
+            pass
+
+    def _query_llm_telemetry(self, run_id: str | None) -> dict[str, Any]:
+        default_model = ""
+        if hasattr(self.llm_router, "active_model_for_run"):
+            try:
+                default_model = str(self.llm_router.active_model_for_run(run_id) or "")
+            except Exception:
+                default_model = ""
+        elif hasattr(self.llm_router, "cfg") and getattr(self.llm_router.cfg, "batch_model", None) is not None:
+            default_model = str(self.llm_router.cfg.batch_model.llm_model or "")
+
+        run_prompt = 0
+        run_completion = 0
+        run_total = 0
+        run_calls = 0
+        run_duration_ms = 0
+        latest_model = ""
+        latest_tps = 0.0
+        hist_prompt = 0
+        hist_completion = 0
+        hist_total = 0
+        hist_calls = 0
+
+        with self.db.connect() as conn:
+            hist_row = conn.execute(
+                """
+                SELECT COALESCE(SUM(prompt_tokens), 0) AS p,
+                       COALESCE(SUM(completion_tokens), 0) AS c,
+                       COALESCE(SUM(total_tokens), 0) AS t,
+                       COUNT(*) AS n
+                FROM llm_usage
+                """
+            ).fetchone()
+            if hist_row is not None:
+                hist_prompt = int(hist_row["p"] or 0)
+                hist_completion = int(hist_row["c"] or 0)
+                hist_total = int(hist_row["t"] or 0)
+                hist_calls = int(hist_row["n"] or 0)
+
+            if run_id:
+                run_row = conn.execute(
+                    """
+                    SELECT COALESCE(SUM(prompt_tokens), 0) AS p,
+                           COALESCE(SUM(completion_tokens), 0) AS c,
+                           COALESCE(SUM(total_tokens), 0) AS t,
+                           COALESCE(SUM(duration_ms), 0) AS d,
+                           COUNT(*) AS n
+                    FROM llm_usage
+                    WHERE run_id = ?
+                    """,
+                    (run_id,),
+                ).fetchone()
+                if run_row is not None:
+                    run_prompt = int(run_row["p"] or 0)
+                    run_completion = int(run_row["c"] or 0)
+                    run_total = int(run_row["t"] or 0)
+                    run_duration_ms = int(run_row["d"] or 0)
+                    run_calls = int(run_row["n"] or 0)
+                latest = conn.execute(
+                    "SELECT model, tps FROM llm_usage WHERE run_id = ? ORDER BY id DESC LIMIT 1",
+                    (run_id,),
+                ).fetchone()
+                if latest is not None:
+                    latest_model = str(latest["model"] or "")
+                    latest_tps = round(float(latest["tps"] or 0.0), 1)
+            else:
+                latest = conn.execute(
+                    "SELECT model, tps FROM llm_usage ORDER BY id DESC LIMIT 1"
+                ).fetchone()
+                if latest is not None:
+                    latest_model = str(latest["model"] or "")
+                    latest_tps = round(float(latest["tps"] or 0.0), 1)
+
+        avg_basis = run_completion if run_completion > 0 else run_total
+        avg_tps = round(avg_basis / max(0.001, run_duration_ms / 1000.0), 1) if (avg_basis > 0 and run_duration_ms > 0) else 0.0
+        return {
+            "model": latest_model or default_model,
+            "tps": latest_tps,
+            "avg_tps": avg_tps,
+            "run_prompt_tokens": run_prompt,
+            "run_completion_tokens": run_completion,
+            "run_total_tokens": run_total,
+            "run_calls": run_calls,
+            "history_prompt_tokens": hist_prompt,
+            "history_completion_tokens": hist_completion,
+            "history_total_tokens": hist_total,
+            "history_calls": hist_calls,
+        }
 
     def has_unfinished_runs(self) -> bool:
         with self.db.connect() as conn:
@@ -962,11 +1062,12 @@ class PipelineOrchestrator:
             self._sync_run_counters(run_id, force_emit=True)
 
         try:
-            drafts = await synthesize_personal_core_drafts(
-                self.coord,
-                self.llm_router,
-                on_progress=_on_progress,
-            )
+            with bind_llm_usage_context(run_id, "draft_me_core"):
+                drafts = await synthesize_personal_core_drafts(
+                    self.coord,
+                    self.llm_router,
+                    on_progress=_on_progress,
+                )
             self._update_checkpoint(
                 run_id,
                 "draft",
@@ -1109,7 +1210,8 @@ class PipelineOrchestrator:
         self._update_checkpoint(run_id, "draft", "draft_focus", "focus", status="running", error_msg="")
         self._sync_run_counters(run_id, force_emit=True)
         try:
-            focus_path = await synthesize_current_focus_draft(self.coord, self.llm_router)
+            with bind_llm_usage_context(run_id, "draft_focus"):
+                focus_path = await synthesize_current_focus_draft(self.coord, self.llm_router)
             self._update_checkpoint(
                 run_id,
                 "draft",
@@ -1134,7 +1236,8 @@ class PipelineOrchestrator:
     async def _execute_rate_cp(self, run_id: str, doc_id: str, source_id: str) -> None:
         self._update_checkpoint(run_id, "compile", "rate", doc_id, source_id=source_id, status="running", error_msg="")
         try:
-            res = await rate_document(self.coord, self.llm_router, doc_id)
+            with bind_llm_usage_context(run_id, "rate"):
+                res = await rate_document(self.coord, self.llm_router, doc_id)
             self._update_checkpoint(
                 run_id,
                 "compile",
@@ -1161,7 +1264,8 @@ class PipelineOrchestrator:
     async def _execute_extract_cp(self, run_id: str, doc_id: str, source_id: str) -> None:
         self._update_checkpoint(run_id, "compile", "extract", doc_id, source_id=source_id, status="running", error_msg="")
         try:
-            ext = await extract_single_document(self.coord, self.llm_router, doc_id)
+            with bind_llm_usage_context(run_id, "extract"):
+                ext = await extract_single_document(self.coord, self.llm_router, doc_id)
             self._update_checkpoint(
                 run_id,
                 "compile",
@@ -1199,7 +1303,8 @@ class PipelineOrchestrator:
     ) -> None:
         self._update_checkpoint(run_id, "compile", "compile_topic", slug, status="running", error_msg="")
         try:
-            res = await compile_single_topic(self.coord, self.llm_router, slug, all_snaps=all_snaps)
+            with bind_llm_usage_context(run_id, "compile_topic"):
+                res = await compile_single_topic(self.coord, self.llm_router, slug, all_snaps=all_snaps)
             self._update_checkpoint(
                 run_id,
                 "compile",
@@ -1225,13 +1330,14 @@ class PipelineOrchestrator:
         self._update_checkpoint(run_id, "compile", "digest", "today", status="running", error_msg="")
         try:
             self.coord.rebuild_index_md()
-            recs = await build_today_recommendations(
-                self.coord,
-                self.llm_router,
-                timezone_name=self.timezone_name,
-            )
-            doc_ids = self._collect_crawled_doc_ids(run_id)
-            props = await generate_proposals_for_documents(self.coord, self.llm_router, doc_ids)
+            with bind_llm_usage_context(run_id, "digest"):
+                recs = await build_today_recommendations(
+                    self.coord,
+                    self.llm_router,
+                    timezone_name=self.timezone_name,
+                )
+                doc_ids = self._collect_crawled_doc_ids(run_id)
+                props = await generate_proposals_for_documents(self.coord, self.llm_router, doc_ids)
             self._update_checkpoint(
                 run_id,
                 "compile",
@@ -2008,6 +2114,7 @@ class PipelineOrchestrator:
                     "topics_done": 0,
                     "topics_total": 0,
                     "topics_failed": 0,
+                    "llm": self._query_llm_telemetry(None),
                 },
                 "checkpoints": [],
                 "failed_items": [],
@@ -2230,6 +2337,7 @@ class PipelineOrchestrator:
                 "topics_done": top_done,
                 "topics_total": top_total,
                 "topics_failed": top_failed,
+                "llm": self._query_llm_telemetry(rid),
             },
             "checkpoints": formatted_cps,
             "failed_items": failed_items,

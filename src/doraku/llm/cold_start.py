@@ -277,6 +277,8 @@ def _save_core_drafts(
     worldview_md: str,
     now_iso: str,
 ) -> dict[str, Path]:
+    safe_methodology_md, _ = coord.sanitize_citations(methodology_md)
+    safe_worldview_md, _ = coord.sanitize_citations(worldview_md)
     meth_path = coord.save_wiki_page(
         "wiki/me/methodology.md",
         {
@@ -285,7 +287,7 @@ def _save_core_drafts(
             "status": "draft",
             "generated_at": now_iso,
         },
-        methodology_md,
+        safe_methodology_md,
         validate_refs=True,
         log_event=("cold_start_draft", "我的方法论"),
     )
@@ -297,7 +299,7 @@ def _save_core_drafts(
             "status": "draft",
             "generated_at": now_iso,
         },
-        worldview_md,
+        safe_worldview_md,
         validate_refs=True,
         log_event=("cold_start_draft", "我的世界观"),
     )

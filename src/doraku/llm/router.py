@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from datetime import datetime, timezone
 import json
 import re
 import time
@@ -11,10 +15,44 @@ from pydantic import BaseModel, ValidationError
 
 from doraku.config import DorakuConfig, ModelEndpointConfig, resolve_secret
 from doraku.observability.logger import StructuredLogger
+from doraku.storage.db import Database
 
 T = TypeVar("T", bound=BaseModel)
 
 _CODE_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
+_LLM_CALL_CONTEXT: ContextVar[tuple[str, str]] = ContextVar("doraku_llm_call_ctx", default=("", ""))
+
+UsageListener = Callable[[dict[str, Any]], None]
+
+
+@contextmanager
+def bind_llm_usage_context(run_id: str, stage: str = "") -> Iterator[None]:
+    """Attach pipeline run_id and stage to nested LLMRouter calls in this async task."""
+    token = _LLM_CALL_CONTEXT.set((str(run_id or ""), str(stage or "")))
+    try:
+        yield
+    finally:
+        _LLM_CALL_CONTEXT.reset(token)
+
+
+def extract_token_counts(usage: dict[str, Any] | None) -> tuple[int, int, int]:
+    """Normalize provider usage dicts (OpenAI / Anthropic / Responses) to (prompt, completion, total)."""
+    if not isinstance(usage, dict):
+        return 0, 0, 0
+
+    def _int_val(key: str) -> int:
+        raw = usage.get(key)
+        try:
+            return max(0, int(raw or 0))
+        except (TypeError, ValueError):
+            return 0
+
+    prompt = _int_val("prompt_tokens") or _int_val("input_tokens")
+    completion = _int_val("completion_tokens") or _int_val("output_tokens")
+    total = _int_val("total_tokens")
+    if total < prompt + completion:
+        total = prompt + completion
+    return prompt, completion, total
 
 
 def _extract_json_text(raw: str) -> str:
@@ -45,14 +83,88 @@ class LLMRouter:
         runtime_dir: Path,
         logger: StructuredLogger,
         *,
+        db: Database | None = None,
         client: httpx.AsyncClient | None = None,
         timeout: float = 90.0,
     ) -> None:
         self.cfg = cfg
         self.runtime_dir = Path(runtime_dir)
         self.logger = logger
+        self.db = db
         self._client = client
         self.timeout = timeout
+        self._usage_listeners: list[UsageListener] = []
+        self._active_models_by_run: dict[str, str] = {}
+        self.last_active_model: str = cfg.batch_model.llm_model
+
+    def add_usage_listener(self, listener: UsageListener) -> None:
+        self._usage_listeners.append(listener)
+
+    def active_model_for_run(self, run_id: str | None = None) -> str:
+        if run_id and run_id in self._active_models_by_run:
+            return self._active_models_by_run[run_id]
+        return self.last_active_model or self.cfg.batch_model.llm_model
+
+    def _record_usage_event(
+        self,
+        *,
+        run_id: str,
+        stage: str,
+        model: str,
+        schema_name: str,
+        usage: dict[str, Any],
+        duration_ms: int,
+    ) -> dict[str, Any]:
+        prompt_tokens, completion_tokens, total_tokens = extract_token_counts(usage)
+        dur_sec = max(0.001, duration_ms / 1000.0)
+        basis_tokens = completion_tokens if completion_tokens > 0 else total_tokens
+        tps = round(basis_tokens / dur_sec, 1) if basis_tokens > 0 else 0.0
+        now_iso = datetime.now(timezone.utc).isoformat()
+        event = {
+            "run_id": run_id,
+            "stage": stage,
+            "model": model,
+            "schema_name": schema_name,
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": total_tokens,
+            "duration_ms": duration_ms,
+            "tps": tps,
+            "created_at": now_iso,
+        }
+        if self.db is not None:
+            try:
+                with self.db.connect() as conn:
+                    conn.execute(
+                        """
+                        INSERT INTO llm_usage(
+                            run_id, stage, model, schema_name,
+                            prompt_tokens, completion_tokens, total_tokens,
+                            duration_ms, tps, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            run_id,
+                            stage,
+                            model,
+                            schema_name,
+                            prompt_tokens,
+                            completion_tokens,
+                            total_tokens,
+                            duration_ms,
+                            tps,
+                            now_iso,
+                        ),
+                    )
+            except Exception as exc:
+                self.logger.log("WARN", "llm.router", f"failed to persist llm_usage: {exc}")
+
+        for listener in list(self._usage_listeners):
+            try:
+                listener(event)
+            except Exception:
+                pass
+        return event
 
     def resolve_endpoint(self, model_alias: str) -> ModelEndpointConfig:
         if model_alias == "batch" or model_alias == self.cfg.batch_model.llm_model:
@@ -171,6 +283,11 @@ class LLMRouter:
             + f"Schema: {schema_json}"
         )
 
+        run_id, stage = _LLM_CALL_CONTEXT.get()
+        self.last_active_model = ep.llm_model
+        if run_id:
+            self._active_models_by_run[run_id] = ep.llm_model
+
         cur_prompt = prompt
         cur_max_tokens = max_tokens
         last_err: Exception | None = None
@@ -179,14 +296,27 @@ class LLMRouter:
             raw_text, usage, finish_reason = await self._call_provider(
                 ep, api_key, sys_prompt, cur_prompt, cur_max_tokens
             )
-            duration_ms = int((time.monotonic() - t0) * 1000)
+            duration_ms = max(1, int((time.monotonic() - t0) * 1000))
+            usage_event = self._record_usage_event(
+                run_id=run_id,
+                stage=stage,
+                model=ep.llm_model,
+                schema_name=schema_model.__name__,
+                usage=usage,
+                duration_ms=duration_ms,
+            )
             self.logger.log(
                 "INFO",
                 "llm.router",
                 f"completed {schema_model.__name__} via {ep.llm_model}",
                 duration_ms=duration_ms,
                 retry=attempt,
-                detail={"model": ep.llm_model, "finish_reason": finish_reason, "usage": usage},
+                detail={
+                    "model": ep.llm_model,
+                    "finish_reason": finish_reason,
+                    "usage": usage,
+                    "tps": usage_event["tps"],
+                },
             )
             try:
                 candidate = _extract_json_text(raw_text)

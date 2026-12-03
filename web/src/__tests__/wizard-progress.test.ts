@@ -17,8 +17,10 @@ import {
 import {
   computeBarSegments,
   filterCheckpoints,
+  formatTokenCount,
   getPipelineActionAvailability,
 } from "../pages/ProgressPage";
+import { normalizeFontSize, normalizeThemeMode } from "../styles/preferences";
 
 describe("Wizard routing and progress helpers", () => {
   it("parses /progress deep link as progress route", () => {
@@ -148,5 +150,23 @@ describe("computeBarSegments", () => {
     expect(getPipelineActionAvailability("paused", 2)).toEqual({ canResume: true, canRetryAll: true });
     expect(getPipelineActionAvailability("completed_with_errors", 1)).toEqual({ canResume: true, canRetryAll: true });
     expect(getPipelineActionAvailability("failed", 0)).toEqual({ canResume: true, canRetryAll: true });
+  });
+
+  it("formats token counts and normalizes font size / theme display preferences", () => {
+    expect(formatTokenCount(0)).toBe("0");
+    expect(formatTokenCount(842)).toBe("842");
+    expect(formatTokenCount(12345)).toBe("12,345");
+    expect(formatTokenCount(1_500_000)).toBe("1.50M");
+    expect(formatTokenCount(undefined)).toBe("0");
+
+    expect(normalizeFontSize(null)).toBe("medium");
+    expect(normalizeFontSize("small")).toBe("small");
+    expect(normalizeFontSize("large")).toBe("large");
+    expect(normalizeFontSize("bogus")).toBe("medium");
+
+    expect(normalizeThemeMode(null)).toBe("light");
+    expect(normalizeThemeMode("dark")).toBe("dark");
+    expect(normalizeThemeMode("light")).toBe("light");
+    expect(normalizeThemeMode("sepia")).toBe("light");
   });
 });

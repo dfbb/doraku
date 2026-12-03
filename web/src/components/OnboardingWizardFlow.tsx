@@ -102,6 +102,19 @@ interface PipelineStatusSnapshot {
     me_core_failed?: number;
     me_core_running?: boolean;
     me_core_phase?: string;
+    llm?: {
+      model: string;
+      tps: number;
+      avg_tps: number;
+      run_prompt_tokens: number;
+      run_completion_tokens: number;
+      run_total_tokens: number;
+      run_calls: number;
+      history_prompt_tokens: number;
+      history_completion_tokens: number;
+      history_total_tokens: number;
+      history_calls: number;
+    };
   };
 }
 
@@ -911,6 +924,16 @@ export function OnboardingWizardFlow({
                     <span className="mini-bar-count tabular">{coreDone}/{Math.max(coreTotal, 1)}</span>
                   </div>
                 </div>
+                {pipelineStatus?.compile?.llm && (
+                  <div className="meta-line tabular" style={{ marginBottom: 0 }}>
+                    <span>模型：{pipelineStatus.compile.llm.model || "—"}</span>
+                    <span>
+                      TPS：{pipelineStatus.compile.llm.tps > 0 ? `${pipelineStatus.compile.llm.tps.toFixed(1)} tok/s` : "—"}
+                    </span>
+                    <span>本次：{pipelineStatus.compile.llm.run_total_tokens.toLocaleString("en-US")} tokens</span>
+                    <span>历史总计：{pipelineStatus.compile.llm.history_total_tokens.toLocaleString("en-US")} tokens</span>
+                  </div>
+                )}
               </div>
             );
           })()}
