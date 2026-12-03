@@ -390,19 +390,6 @@ def _build_stage_b_context(
 ) -> tuple[str, bool, dict[str, Any], int]:
     with coord.db.connect() as conn:
         self_doc_count = int(conn.execute("SELECT COUNT(*) FROM documents WHERE is_self = 1").fetchone()[0])
-        self_block_count = int(
-            conn.execute(
-                """
-                SELECT COUNT(*) FROM documents d
-                JOIN doc_blocks b ON b.doc_id = d.id AND b.version = d.current_version
-                WHERE d.is_self = 1
-                  AND (
-                    b.speaker_role = 'self'
-                    OR (d.source_type != 'personal_interview' AND b.speaker_role IS NULL)
-                  )
-                """
-            ).fetchone()[0]
-        )
         rss_names = [
             str(r["name"]).strip()
             for r in conn.execute(
@@ -450,7 +437,7 @@ def _build_stage_b_context(
 
     personal_excerpts = _read_personal_core_excerpts(coord)
     has_external = bool(ext_lines or rss_names or rss_headlines)
-    has_personal = bool(personal_excerpts or self_block_count > 0)
+    has_personal = bool(personal_excerpts)
 
     if not has_external and not has_personal:
         return "", False, {}, self_doc_count
@@ -494,6 +481,9 @@ def _build_stage_b_context(
             ext_lines,
             remaining,
         )
+
+    if not sections:
+        return "", False, {}, self_doc_count
 
     context = "\n\n".join(sections)[:_STAGE_B_CONTEXT_BUDGET]
     stats = {

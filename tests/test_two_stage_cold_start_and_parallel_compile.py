@@ -231,6 +231,31 @@ async def test_stage_a_and_b_graceful_starter_when_empty(tmp_path: Path):
 
 
 @pytest.mark.asyncio
+async def test_stage_b_does_not_call_llm_when_self_blocks_lack_core_drafts_and_media_empty(tmp_path: Path):
+    coord = _make_coord(tmp_path)
+    ingest_document(
+        coord,
+        title="本人思考笔记",
+        body="从第一性原理推演系统边界。",
+        source_type="personal_note",
+        channel="manual_upload",
+        origin_ref="note.md",
+        author="方汉",
+        is_self=True,
+    )
+
+    class ExplodingRouter:
+        async def complete_json(self, *args: Any, **kwargs: Any) -> BaseModel:
+            raise AssertionError("LLM must not be invoked when Stage B context is empty")
+
+    focus_path = await synthesize_current_focus_draft(coord, ExplodingRouter())  # type: ignore[arg-type]
+    assert focus_path.exists()
+    parsed = parse_markdown_file(focus_path)
+    assert parsed.frontmatter["status"] == "active_draft"
+    assert parsed.frontmatter.get("starter") is True
+
+
+@pytest.mark.asyncio
 async def test_parallel_wiki_compiler_runs_extraction_and_topics_concurrently(tmp_path: Path):
     coord = _make_coord(tmp_path)
     doc_ids: list[str] = []
