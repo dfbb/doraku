@@ -264,3 +264,55 @@ async def test_llm_router_bumps_max_tokens_when_truncated_by_length(tmp_path: Pa
     assert res.score == 4
     assert seen_max_tokens == [4096, 8192]
     await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_llm_router_parses_json_with_nested_markdown_fences_and_extra_data(tmp_path: Path, monkeypatch):
+    from doraku.llm.wiki_compiler import TopicCompileOutput
+
+    monkeypatch.setenv("DEEPSEEK_TOKEN", "sk-test-deepseek")
+    rt = tmp_path / "rt"
+    cfg = load_config(runtime_dir=rt)
+
+    # 1. Raw JSON whose body_md contains inner Markdown fenced code blocks (e.g. AsyncGRPOTrainer)
+    raw_with_inner_fence = json.dumps(
+        {
+            "title": "AsyncGRPOTrainer",
+            "body_md": "# AsyncGRPOTrainer\n\n```python\nclass AsyncGRPOTrainer:\n    pass\n```\n\n```\n\n```\n",
+        },
+        ensure_ascii=False,
+    )
+    # 2. Outer ```json ... ``` fence wrapping JSON that ALSO has inner ```python ... ``` code blocks
+    outer_fenced_with_inner = f"```json\n{raw_with_inner_fence}\n```"
+    # 3. Valid JSON followed by extra trailing JSON/text ("Extra data: line 2 column 1")
+    extra_data_payload = f"{raw_with_inner_fence}\n{{\"note\": \"extra\"}}\nDone."
+    # 4. Non-JSON on attempt 0 triggers DeepSeek json_object response_format on retry
+    responses = [raw_with_inner_fence, outer_fenced_with_inner, extra_data_payload, "plain markdown", raw_with_inner_fence]
+    seen_response_formats: list[Any] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        seen_response_formats.append(body.get("response_format"))
+        content = responses.pop(0)
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": content}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 200, "total_tokens": 300},
+            },
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    router = LLMRouter(cfg, rt, StructuredLogger(rt / "logs", mirror_stdout=False), client=client)
+
+    out1 = await router.complete_json("compile", TopicCompileOutput, model_alias="batch")
+    out2 = await router.complete_json("compile", TopicCompileOutput, model_alias="batch")
+    out3 = await router.complete_json("compile", TopicCompileOutput, model_alias="batch")
+    out4 = await router.complete_json("compile", TopicCompileOutput, model_alias="batch")
+    await client.aclose()
+
+    for out in (out1, out2, out3, out4):
+        assert out.title == "AsyncGRPOTrainer"
+        assert "class AsyncGRPOTrainer" in out.body_md
+    # Attempt 0 for out1/out2/out3 succeeded on first try without retry; out4 retried with json_object
+    assert seen_response_formats == [None, None, None, None, {"type": "json_object"}]

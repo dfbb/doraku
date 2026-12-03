@@ -55,11 +55,22 @@ def extract_token_counts(usage: dict[str, Any] | None) -> tuple[int, int, int]:
     return prompt, completion, total
 
 
+def _strip_outer_code_fence(text: str) -> str:
+    s = text.strip()
+    if not s.startswith("```"):
+        return s
+    first_nl = s.find("\n")
+    if first_nl == -1:
+        return s
+    inner = s[first_nl + 1 :]
+    last_fence = inner.rfind("```")
+    if last_fence != -1 and inner[last_fence + 3 :].strip() == "":
+        return inner[:last_fence].strip()
+    return s
+
+
 def _extract_json_text(raw: str) -> str:
-    text = raw.strip()
-    m = _CODE_FENCE_RE.search(text)
-    if m:
-        text = m.group(1).strip()
+    text = _strip_outer_code_fence(raw)
     if text.startswith("{") or text.startswith("["):
         return text
     start = text.find("{")
@@ -67,6 +78,53 @@ def _extract_json_text(raw: str) -> str:
     if start != -1 and end > start:
         return text[start : end + 1]
     return text
+
+
+def _iter_json_candidates(raw: str) -> list[Any]:
+    """Extract valid JSON objects from LLM text without breaking on inner Markdown code fences or trailing data."""
+    stripped = raw.strip()
+    if not stripped:
+        return []
+    cleaned = _strip_outer_code_fence(stripped)
+    sources = [cleaned] if cleaned == stripped else [cleaned, stripped]
+    candidates: list[Any] = []
+    seen_json: set[str] = set()
+
+    for strict in (True, False):
+        decoder = json.JSONDecoder(strict=strict)
+        for text in sources:
+            # Fast path: whole text or prefix parses directly (handles trailing 'Extra data')
+            try:
+                obj, _ = decoder.raw_decode(text)
+                if isinstance(obj, (dict, list)):
+                    key = json.dumps(obj, sort_keys=True, ensure_ascii=False)
+                    if key not in seen_json:
+                        seen_json.add(key)
+                        candidates.append(obj)
+            except json.JSONDecodeError:
+                pass
+
+            # Scan balanced '{' objects (handles leading prose / code fences / multiple objects)
+            pos = 0
+            while True:
+                idx = text.find("{", pos)
+                if idx == -1:
+                    break
+                try:
+                    obj, end = decoder.raw_decode(text, idx)
+                    if isinstance(obj, dict):
+                        key = json.dumps(obj, sort_keys=True, ensure_ascii=False)
+                        if key not in seen_json:
+                            seen_json.add(key)
+                            candidates.append(obj)
+                        pos = end
+                        continue
+                except json.JSONDecodeError:
+                    pass
+                pos = idx + 1
+        if candidates:
+            break
+    return candidates
 
 
 def _build_endpoint_url(base_url: str, suffix: str) -> str:
@@ -182,6 +240,8 @@ class LLMRouter:
         system: str,
         user_prompt: str,
         max_tokens: int,
+        *,
+        force_json_mode: bool = False,
     ) -> tuple[str, dict[str, Any], str]:
         owns_client = self._client is None
         client = self._client or httpx.AsyncClient(timeout=self.timeout)
@@ -251,6 +311,10 @@ class LLMRouter:
                 "max_tokens": effective_max,
                 "temperature": 0.2,
             }
+            if force_json_mode and (
+                ep.provider_name.lower() == "deepseek" or "deepseek" in ep.llm_base_url.lower()
+            ):
+                payload["response_format"] = {"type": "json_object"}
             resp = await client.post(url, headers=headers, json=payload)
             resp.raise_for_status()
             data = resp.json()
@@ -294,7 +358,12 @@ class LLMRouter:
         for attempt in range(3):
             t0 = time.monotonic()
             raw_text, usage, finish_reason = await self._call_provider(
-                ep, api_key, sys_prompt, cur_prompt, cur_max_tokens
+                ep,
+                api_key,
+                sys_prompt,
+                cur_prompt,
+                cur_max_tokens,
+                force_json_mode=(attempt >= 1),
             )
             duration_ms = max(1, int((time.monotonic() - t0) * 1000))
             usage_event = self._record_usage_event(
@@ -319,9 +388,19 @@ class LLMRouter:
                 },
             )
             try:
-                candidate = _extract_json_text(raw_text)
-                parsed = json.loads(candidate)
-                return schema_model.model_validate(parsed)
+                candidates = _iter_json_candidates(raw_text)
+                if not candidates:
+                    # Trigger a descriptive JSONDecodeError for retry diagnostics
+                    json.loads(_extract_json_text(raw_text))
+                validation_err: ValidationError | None = None
+                for parsed in candidates:
+                    try:
+                        return schema_model.model_validate(parsed)
+                    except ValidationError as verr:
+                        validation_err = verr
+                if validation_err is not None:
+                    raise validation_err
+                raise json.JSONDecodeError("No JSON object found", raw_text, 0)
             except (json.JSONDecodeError, ValidationError) as exc:
                 last_err = exc
                 if finish_reason in {"length", "max_tokens"} or not raw_text.strip():
@@ -336,11 +415,14 @@ class LLMRouter:
                         "error": str(exc)[:300],
                         "finish_reason": finish_reason,
                         "next_max_tokens": cur_max_tokens,
+                        "raw_len": len(raw_text),
+                        "raw_preview": raw_text.strip()[:160],
                     },
                 )
                 cur_prompt = (
                     f"{prompt}\n\n[Previous response failed JSON/schema validation: {str(exc)[:240]}. "
-                    "Respond ONLY with concise valid JSON matching the schema.]"
+                    "Respond ONLY with a single raw JSON object starting with '{' and ending with '}'. "
+                    "Do NOT wrap the JSON in markdown code fences, and escape newlines inside strings as \\n.]"
                 )
 
         raise RuntimeError(f"LLM failed to produce valid {schema_model.__name__}: {last_err}")
