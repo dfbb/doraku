@@ -102,6 +102,18 @@ interface RssEntriesResponse {
 type ReadingSubTab = "feed" | "rss";
 
 export const RSS_PAGE_SIZE = 100;
+export const RSS_SUMMARY_MAX_CHARS = 300;
+
+export function truncateRssSummary(raw: string, maxChars = RSS_SUMMARY_MAX_CHARS): string {
+  const cleaned = (raw || "")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return "";
+  const chars = Array.from(cleaned);
+  if (chars.length <= maxChars) return cleaned;
+  return `${chars.slice(0, maxChars).join("").trimEnd()}…`;
+}
 
 export function mergeRssEntriesPage<T extends { id: string }>(
   prev: T[],
@@ -146,7 +158,7 @@ export function TodayReadingPage({
   const [rssLoading, setRssLoading] = useState(false);
   const [rssLoadingMore, setRssLoadingMore] = useState(false);
   const [rssError, setRssError] = useState("");
-  const [openingEntryId, setOpeningEntryId] = useState<string | null>(null);
+  const [ingestingEntryIds, setIngestingEntryIds] = useState<Set<string>>(() => new Set());
   const rssFilterInitRef = useRef(true);
   const rssRequestSeqRef = useRef(0);
 
@@ -277,11 +289,17 @@ export function TodayReadingPage({
     setNotice(`已触发今日推荐刷新任务（${res.job_id}）`);
   }
 
-  async function handleOpenRssEntry(entry: RssEntryItem) {
-    if (openingEntryId !== null) return;
-    setOpeningEntryId(entry.id);
+  async function handleReadRssOriginal(entry: RssEntryItem) {
+    const alreadyIngested = entry.status === "ingested" && Boolean(entry.ingested_doc_id);
+    if (alreadyIngested || ingestingEntryIds.has(entry.id)) {
+      return;
+    }
+    setIngestingEntryIds((prev) => {
+      const next = new Set(prev);
+      next.add(entry.id);
+      return next;
+    });
     setRssError("");
-    setNotice("");
     try {
       const detail = await apiClient.post<DocumentDetail>(
         `/api/v1/rss/entries/${encodeURIComponent(entry.id)}/open`,
@@ -291,17 +309,16 @@ export function TodayReadingPage({
           it.id === entry.id ? { ...it, status: "ingested", ingested_doc_id: detail.id } : it,
         ),
       );
-      setActiveDoc(detail);
-      setHighlightAnchor("");
-      setNotice(`已按需抓取并入库：《${detail.title}》`);
+      setNotice(`已在后台抓取并入库：《${detail.title}》`);
       void loadFeed();
-      if (rssEntries.length <= RSS_PAGE_SIZE) {
-        void loadRssEntries(rssSourceFilter, rssQuery, { offset: 0, append: false });
-      }
     } catch (err) {
       setRssError(err instanceof Error ? err.message : String(err));
     } finally {
-      setOpeningEntryId(null);
+      setIngestingEntryIds((prev) => {
+        const next = new Set(prev);
+        next.delete(entry.id);
+        return next;
+      });
     }
   }
 
@@ -498,25 +515,62 @@ export function TodayReadingPage({
                 <div>
                   {rssEntries.map((entry) => {
                     const isIngested = entry.status === "ingested" && Boolean(entry.ingested_doc_id);
-                    const isOpening = openingEntryId === entry.id;
+                    const isIngesting = ingestingEntryIds.has(entry.id);
                     const safeOriginUrl = entry.url ? resolveSafeHref(entry.url) : null;
+                    const summaryPreview = truncateRssSummary(entry.summary);
                     return (
                       <article key={entry.id} className="rss-entry-row">
                         <div className="rss-entry-head">
-                          <button
-                            type="button"
-                            className="rss-entry-btn"
-                            disabled={openingEntryId !== null}
-                            onClick={() => void handleOpenRssEntry(entry)}
-                          >
-                            {isOpening ? `正在抓取全文：${entry.title}` : entry.title}
-                          </button>
-                          <span
-                            className="badge-pill"
-                            data-tone={isOpening ? "warn" : isIngested ? "ok" : "accent"}
-                          >
-                            {isOpening ? "抓取全文中…" : isIngested ? "已入库" : "点击抓全文入库"}
-                          </span>
+                          {safeOriginUrl ? (
+                            <a
+                              href={safeOriginUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="rss-entry-btn"
+                              onClick={() => void handleReadRssOriginal(entry)}
+                            >
+                              {entry.title}
+                            </a>
+                          ) : (
+                            <button
+                              type="button"
+                              className="rss-entry-btn"
+                              onClick={() => void handleReadRssOriginal(entry)}
+                            >
+                              {entry.title}
+                            </button>
+                          )}
+                          <div className="rss-entry-actions">
+                            {isIngesting && (
+                              <span className="badge-pill" data-tone="warn">
+                                后台抓取中…
+                              </span>
+                            )}
+                            {!isIngesting && isIngested && (
+                              <span className="badge-pill" data-tone="ok">
+                                已入库
+                              </span>
+                            )}
+                            {safeOriginUrl ? (
+                              <a
+                                href={safeOriginUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="btn-subtle rss-read-btn"
+                                onClick={() => void handleReadRssOriginal(entry)}
+                              >
+                                阅读原文
+                              </a>
+                            ) : (
+                              <button
+                                type="button"
+                                className="btn-subtle rss-read-btn"
+                                onClick={() => void handleReadRssOriginal(entry)}
+                              >
+                                阅读原文
+                              </button>
+                            )}
+                          </div>
                         </div>
                         <div className="meta-line tabular">
                           <span>来源：{entry.source_name || entry.source_id}</span>
@@ -524,18 +578,17 @@ export function TodayReadingPage({
                           {(entry.published_at || entry.discovered_at) && (
                             <span>{(entry.published_at || entry.discovered_at).slice(0, 10)}</span>
                           )}
-                          {safeOriginUrl && (
-                            <a
-                              href={safeOriginUrl}
-                              target="_blank"
-                              rel="noopener noreferrer"
+                          {isIngested && entry.ingested_doc_id && (
+                            <button
+                              type="button"
                               className="link-action"
+                              onClick={() => void openDoc(entry.ingested_doc_id!)}
                             >
-                              原链接
-                            </a>
+                              站内阅读
+                            </button>
                           )}
                         </div>
-                        {entry.summary && <p className="prose" style={{ marginBottom: 0 }}>{entry.summary}</p>}
+                        {summaryPreview && <p className="prose" style={{ marginBottom: 0 }}>{summaryPreview}</p>}
                       </article>
                     );
                   })}

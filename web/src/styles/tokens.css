@@ -925,6 +925,14 @@ body,
   color: var(--ink-muted);
 }
 
+.stage-node-phase {
+  font-size: 12px;
+  color: var(--accent);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .progress-bars-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -983,6 +991,40 @@ body,
   height: 100%;
   background-color: var(--status-err);
   transition: width 240ms var(--ease-out);
+}
+
+.hbar-fill-running {
+  height: 100%;
+  flex: 1 1 auto;
+  min-width: 14%;
+  background-image: repeating-linear-gradient(
+    -45deg,
+    rgba(21, 128, 61, 0.28) 0px,
+    rgba(21, 128, 61, 0.28) 8px,
+    rgba(21, 128, 61, 0.1) 8px,
+    rgba(21, 128, 61, 0.1) 16px
+  );
+  background-size: 22.6px 22.6px;
+  animation: hbar-stripes 1.1s linear infinite;
+}
+
+.hbar-fill-running-accent {
+  background-image: repeating-linear-gradient(
+    -45deg,
+    rgba(180, 83, 9, 0.3) 0px,
+    rgba(180, 83, 9, 0.3) 8px,
+    rgba(180, 83, 9, 0.1) 8px,
+    rgba(180, 83, 9, 0.1) 16px
+  );
+}
+
+@keyframes hbar-stripes {
+  from {
+    background-position: 0 0;
+  }
+  to {
+    background-position: 22.6px 0;
+  }
 }
 
 .mini-bars-list {
@@ -1125,12 +1167,29 @@ body,
   padding: 0;
   margin: 0 0 6px;
   text-align: left;
+  text-decoration: none;
   font-family: var(--font-display);
   font-size: var(--text-heading);
   font-weight: 600;
   color: var(--ink-primary);
   cursor: pointer;
   transition: color 160ms var(--ease-out);
+}
+
+.rss-entry-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.rss-read-btn {
+  display: inline-flex;
+  align-items: center;
+  text-decoration: none;
+  padding: 4px 10px;
+  font-size: var(--text-sm);
+  white-space: nowrap;
 }
 
 .rss-entry-btn:hover:not(:disabled) {

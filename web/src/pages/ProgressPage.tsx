@@ -29,6 +29,7 @@ export interface PipelineStageInfo {
   done: number;
   total: number;
   failed: number;
+  phase?: string;
 }
 
 export interface SourceCrawlProgress {
@@ -74,6 +75,16 @@ export interface PipelineStatusResponse {
     total: number;
     failed: number;
     percent: number;
+    running?: boolean;
+    me_core_done?: number;
+    me_core_total?: number;
+    me_core_failed?: number;
+    me_core_running?: boolean;
+    me_core_phase?: string;
+    focus_done?: number;
+    focus_total?: number;
+    focus_failed?: number;
+    focus_running?: boolean;
     rated_done: number;
     rated_total: number;
     rated_failed: number;
@@ -229,12 +240,22 @@ interface HorizontalBarProps {
   total: number;
   fillKind?: "ok" | "accent";
   small?: boolean;
+  active?: boolean;
   label?: string;
 }
 
-function HorizontalBar({ done, failed, total, fillKind = "ok", small = false, label }: HorizontalBarProps) {
+function HorizontalBar({
+  done,
+  failed,
+  total,
+  fillKind = "ok",
+  small = false,
+  active = false,
+  label,
+}: HorizontalBarProps) {
   const { donePct, failedPct } = computeBarSegments(done, failed, total);
   const fillClass = fillKind === "accent" ? "hbar-fill-accent" : "hbar-fill-ok";
+  const showRunning = active && donePct + failedPct < 100;
   return (
     <div
       className={`hbar-track${small ? " hbar-track-sm" : ""}`}
@@ -246,6 +267,11 @@ function HorizontalBar({ done, failed, total, fillKind = "ok", small = false, la
     >
       {donePct > 0 && <div className={fillClass} style={{ width: `${donePct}%` }} />}
       {failedPct > 0 && <div className="hbar-fill-err" style={{ width: `${failedPct}%` }} />}
+      {showRunning && (
+        <div
+          className={`hbar-fill-running${fillKind === "accent" ? " hbar-fill-running-accent" : ""}`}
+        />
+      )}
     </div>
   );
 }
@@ -314,6 +340,7 @@ export function ProgressPage({ onNavigateOnboarding, onNavigateReading }: Progre
           run_id?: string;
           status?: string;
           current_stage?: string;
+          stages?: PipelineStageInfo[];
           crawl?: PipelineStatusResponse["crawl"];
           compile?: PipelineStatusResponse["compile"];
         };
@@ -335,6 +362,7 @@ export function ProgressPage({ onNavigateOnboarding, onNavigateReading }: Progre
                 ...prev,
                 status: parsed.status ?? prev.status,
                 current_stage: parsed.current_stage ?? prev.current_stage,
+                stages: parsed.stages ?? prev.stages,
                 crawl: parsed.crawl ?? prev.crawl,
                 compile: parsed.compile ?? prev.compile,
               };
@@ -436,6 +464,21 @@ export function ProgressPage({ onNavigateOnboarding, onNavigateReading }: Progre
   const compileFailed = data?.compile.failed ?? 0;
   const compileTotal = data?.compile.total ?? 0;
   const compileSeg = computeBarSegments(compileDone, compileFailed, compileTotal);
+  const compileRunning = Boolean(data?.compile.running);
+  const meCoreDone = data?.compile.me_core_done ?? 0;
+  const meCoreFailed = data?.compile.me_core_failed ?? 0;
+  const meCoreTotal = data?.compile.me_core_total ?? 0;
+  const meCoreRunning = Boolean(data?.compile.me_core_running);
+  const meCorePhase = data?.compile.me_core_phase ?? "";
+  const focusDone = data?.compile.focus_done ?? 0;
+  const focusFailed = data?.compile.focus_failed ?? 0;
+  const focusTotal = data?.compile.focus_total ?? 0;
+  const focusRunning = Boolean(data?.compile.focus_running);
+  const crawlActive = Boolean(
+    data?.status === "running" &&
+      (data.crawl.discovering.length > 0 ||
+        Object.values(data.crawl.by_source).some((s) => s.status === "running" || s.discovering)),
+  );
 
   const allCheckpoints = data?.checkpoints ?? [];
   const filteredCheckpoints = useMemo(
@@ -562,6 +605,11 @@ export function ProgressPage({ onNavigateOnboarding, onNavigateReading }: Progre
                   {st.failed > 0 ? ` · 失败 ${st.failed}` : ""}
                 </span>
               </div>
+              {st.status === "running" && st.phase && (
+                <div className="stage-node-phase" title={st.phase}>
+                  {st.phase}
+                </div>
+              )}
             </div>
           );
         })}
@@ -598,6 +646,7 @@ export function ProgressPage({ onNavigateOnboarding, onNavigateReading }: Progre
             failed={crawlFailed}
             total={crawlTotal}
             fillKind="accent"
+            active={crawlActive}
             label="抓取总进度"
           />
 
@@ -640,8 +689,15 @@ export function ProgressPage({ onNavigateOnboarding, onNavigateReading }: Progre
               <h2 className="section-heading" style={{ margin: "0 0 2px" }}>
                 编译进度（Compile · 4 路并行）
               </h2>
-              <div style={{ fontSize: "var(--text-sm)", color: "var(--ink-muted)" }}>
-                外部入库材料并发执行评分、事实抽取与专题 Wiki 增量编译
+              <div style={{ display: "flex", flexWrap: "wrap", gap: "8px", alignItems: "center" }}>
+                <span style={{ fontSize: "var(--text-sm)", color: "var(--ink-muted)" }}>
+                  个人方法论/世界观归纳、外部材料评分、事实抽取与专题 Wiki 增量编译
+                </span>
+                {meCoreRunning && meCorePhase && (
+                  <span className="badge-pill" data-tone="accent">
+                    方法论/世界观：{meCorePhase}
+                  </span>
+                )}
               </div>
             </div>
             <div className="meter-summary tabular">
@@ -655,10 +711,45 @@ export function ProgressPage({ onNavigateOnboarding, onNavigateReading }: Progre
             failed={compileFailed}
             total={compileTotal}
             fillKind="ok"
+            active={compileRunning}
             label="编译总进度"
           />
 
           <div className="mini-bars-list">
+            <div className="mini-bar-row">
+              <span className="mini-bar-label">方法论 / 世界观</span>
+              <HorizontalBar
+                done={meCoreDone}
+                failed={meCoreFailed}
+                total={meCoreTotal}
+                fillKind="ok"
+                small
+                active={meCoreRunning}
+                label="方法论与世界观编译进度"
+              />
+              <span className="mini-bar-count tabular">
+                {meCoreDone}/{meCoreTotal}
+                {meCoreFailed > 0 ? ` (!${meCoreFailed})` : ""}
+              </span>
+            </div>
+
+            <div className="mini-bar-row">
+              <span className="mini-bar-label">当前关注归纳</span>
+              <HorizontalBar
+                done={focusDone}
+                failed={focusFailed}
+                total={focusTotal}
+                fillKind="ok"
+                small
+                active={focusRunning}
+                label="当前关注归纳进度"
+              />
+              <span className="mini-bar-count tabular">
+                {focusDone}/{focusTotal}
+                {focusFailed > 0 ? ` (!${focusFailed})` : ""}
+              </span>
+            </div>
+
             <div className="mini-bar-row">
               <span className="mini-bar-label">文档评分</span>
               <HorizontalBar

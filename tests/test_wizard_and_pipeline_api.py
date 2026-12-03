@@ -722,3 +722,39 @@ async def test_personal_dir_upload_parses_fullwidth_semicolon_and_rejects_concur
             )
             assert res_done.status_code == 200
             assert res_done.json()["status"] == "completed"
+
+
+@pytest.mark.asyncio
+async def test_cookie_upload_auto_enables_authed_platforms_and_rss_always_default(tmp_path: Path):
+    app, _ = _build_app(tmp_path)
+    async with app.router.lifespan_context(app):
+        headers = _auth_headers(tmp_path)
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            # Even if rss was somehow toggled disabled in DB, default pipeline start still includes rss
+            assert (
+                await client.patch("/api/v1/plugins/rss", json={"enabled": False}, headers=headers)
+            ).status_code == 200
+            r_start = await client.post("/api/v1/pipeline/start", json={}, headers=headers)
+            assert r_start.status_code == 200
+            assert "rss" in r_start.json()["sources"]
+            await app.state.container.pipeline.wait_for_run(r_start.json()["run_id"])
+
+            # Uploading cookies.txt auto-enables authenticated platforms (zhihu, x)
+            cookie_bytes = (
+                "# Netscape HTTP Cookie File\n"
+                ".zhihu.com\tTRUE\t/\tTRUE\t2147483647\tz_c0\tSECRET_ZHIHU\n"
+                ".x.com\tTRUE\t/\tTRUE\t2147483647\tauth_token\tSECRET_X_AUTH\n"
+                ".x.com\tTRUE\t/\tTRUE\t2147483647\tct0\tSECRET_X_CT0\n"
+            ).encode("utf-8")
+            up = await client.post(
+                "/api/v1/credentials/cookies/upload",
+                files={"file": ("cookies.txt", cookie_bytes, "text/plain")},
+                headers=headers,
+            )
+            assert up.status_code == 200
+            plugins = (await client.get("/api/v1/plugins", headers=headers)).json()
+            pmap = {p["id"]: p for p in plugins}
+            assert pmap["zhihu"]["enabled"] is True
+            assert pmap["x"]["enabled"] is True
+            assert pmap["weibo"]["enabled"] is False

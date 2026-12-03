@@ -7,8 +7,13 @@ import {
   normalizeUploadRelativePath,
   parseOwnerNamesInput,
   resolvePipelineSourcesFromPlugins,
+  STEP3_CHANNEL_ORDER,
 } from "../components/OnboardingWizardFlow";
-import { mergeRssEntriesPage } from "../pages/TodayReadingPage";
+import {
+  mergeRssEntriesPage,
+  RSS_SUMMARY_MAX_CHARS,
+  truncateRssSummary,
+} from "../pages/TodayReadingPage";
 import {
   computeBarSegments,
   filterCheckpoints,
@@ -70,6 +75,31 @@ describe("Wizard routing and progress helpers", () => {
       loginLabel: "重新登录",
       syncLabel: "刷新登录态",
     });
+  });
+
+  it("omits rss from Step 3 channel picker and always includes rss by default", () => {
+    expect(STEP3_CHANNEL_ORDER).not.toContain("rss");
+    expect(STEP3_CHANNEL_ORDER).toContain("zhihu");
+    expect(
+      resolvePipelineSourcesFromPlugins([
+        { id: "rss", display_name: "RSS", stage: "M1", enabled: false, status: "ready" },
+        { id: "zhihu", display_name: "Zhihu", stage: "M2", enabled: true, status: "ready" },
+        { id: "active_search", display_name: "Search", stage: "M2", enabled: true, status: "ready" },
+        { id: "weibo", display_name: "Weibo", stage: "M2", enabled: false, status: "unconfigured" },
+      ]),
+    ).toEqual(["rss", "zhihu"]);
+    expect(resolvePipelineSourcesFromPlugins([])).toEqual(["rss"]);
+  });
+
+  it("truncates RSS summaries cleanly to 300 characters max", () => {
+    expect(truncateRssSummary("")).toBe("");
+    expect(truncateRssSummary("  <p>Hello   <b>World</b></p>  ")).toBe("Hello World");
+    const exact300 = "汉".repeat(RSS_SUMMARY_MAX_CHARS);
+    expect(truncateRssSummary(exact300)).toBe(exact300);
+    const longText = `<p>${"字".repeat(420)}</p>`;
+    const out = truncateRssSummary(longText);
+    expect(out.endsWith("…")).toBe(true);
+    expect(Array.from(out).length).toBe(RSS_SUMMARY_MAX_CHARS + 1);
   });
 
   it("merges paginated RSS entries without duplicates on append", () => {

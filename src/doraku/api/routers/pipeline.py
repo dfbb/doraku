@@ -35,9 +35,9 @@ def _resolve_default_sources(c: DorakuContainer) -> list[str]:
     enabled = [
         str(p["plugin_id"])
         for p in c.registry.list_plugins()
-        if p.get("enabled") and str(p.get("plugin_id") or "") != "active_search"
+        if p.get("enabled") and str(p.get("plugin_id") or "") not in {"active_search", "rss"}
     ]
-    return enabled or ["rss"]
+    return ["rss", *enabled]
 
 
 @router.get("/status")

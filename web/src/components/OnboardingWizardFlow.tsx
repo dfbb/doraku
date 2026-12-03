@@ -81,6 +81,7 @@ interface PipelineStageSnapshot {
   done: number;
   total: number;
   failed: number;
+  phase?: string;
 }
 
 interface PipelineStatusSnapshot {
@@ -90,6 +91,18 @@ interface PipelineStatusSnapshot {
   current_stage: string;
   error_msg: string;
   stages: PipelineStageSnapshot[];
+  compile?: {
+    done: number;
+    total: number;
+    failed: number;
+    percent: number;
+    running?: boolean;
+    me_core_done?: number;
+    me_core_total?: number;
+    me_core_failed?: number;
+    me_core_running?: boolean;
+    me_core_phase?: string;
+  };
 }
 
 interface AgentReachLoginResponse {
@@ -124,7 +137,7 @@ export interface OnboardingWizardFlowProps {
 export const SUPPORTED_PERSONAL_EXTS = [".md", ".markdown", ".txt", ".pdf", ".epub"] as const;
 const IGNORED_PATH_PARTS = new Set(["node_modules", "__pycache__", ".git"]);
 
-const CHANNEL_ORDER = ["zhihu", "weibo", "x", "youtube", "hackernews", "rss", "active_search"] as const;
+export const STEP3_CHANNEL_ORDER = ["zhihu", "weibo", "x", "youtube", "hackernews", "active_search"] as const;
 const SOCIAL_PLATFORMS = new Set(["zhihu", "weibo", "x", "youtube", "hackernews"]);
 const CHANNEL_FALLBACK_NAMES: Record<string, { display_name: string; stage: string }> = {
   zhihu: { display_name: "知乎收藏", stage: "M2" },
@@ -132,7 +145,6 @@ const CHANNEL_FALLBACK_NAMES: Record<string, { display_name: string; stage: stri
   x: { display_name: "X / Twitter 书签", stage: "M2" },
   youtube: { display_name: "YouTube 收藏", stage: "M2" },
   hackernews: { display_name: "Hacker News 收藏", stage: "M2" },
-  rss: { display_name: "RSS 订阅（仅索引标题）", stage: "M1" },
   active_search: { display_name: "主动搜索（GitHub / arXiv / X）", stage: "M2" },
 };
 
@@ -178,9 +190,10 @@ export function parseOwnerNamesInput(raw: string): string[] {
 }
 
 export function resolvePipelineSourcesFromPlugins(plugins: PluginInfo[]): string[] {
-  return plugins
-    .filter((p) => p.enabled && p.id !== "active_search")
+  const social = plugins
+    .filter((p) => p.enabled && p.id !== "active_search" && p.id !== "rss")
     .map((p) => p.id);
+  return ["rss", ...social];
 }
 
 export function formatCookieBadge(cred?: CredentialStatus): { text: string; tone: "ok" | "warn" | "muted" } {
@@ -216,7 +229,9 @@ function formatStageAChip(
       return { text: `正在导入个人文档 ${imp.done}/${imp.total}`, tone: "accent" };
     }
     if (core && core.status === "running") {
-      return { text: "阶段 A：正在归纳方法论与世界观草案...", tone: "accent" };
+      const progressText = core.total > 0 ? ` ${core.done}/${core.total}` : "";
+      const phaseText = core.phase ? ` · ${core.phase}` : "";
+      return { text: `阶段 A：方法论与世界观编译中${progressText}${phaseText}`, tone: "accent" };
     }
     return { text: `后台处理中（${pipeline.current_stage || "running"}）`, tone: "accent" };
   }
@@ -852,6 +867,54 @@ export function OnboardingWizardFlow({
             <strong>只读导入目录说明：</strong>此处指定的目录<strong>仅作为只读递归导入/上传源目录</strong>（用于扫描个人演讲、采访与思考笔记），<strong>绝不是 Wiki / Vault 存储目录</strong>，也不会改动原目录中的任何文件。
           </div>
 
+          {(() => {
+            const impStage = pipelineStatus?.stages.find((s) => s.stage === "import_personal");
+            const coreStage = pipelineStatus?.stages.find((s) => s.stage === "draft_me_core");
+            const showStageAProgress =
+              pipelineStatus?.status === "running" &&
+              (impStage?.status === "running" || coreStage?.status === "running");
+            if (!showStageAProgress) return null;
+            const impTotal = impStage?.total ?? 0;
+            const impDone = impStage?.done ?? 0;
+            const impPct = impTotal > 0 ? Math.min(100, Math.round((impDone / impTotal) * 100)) : 0;
+            const coreTotal = coreStage?.total ?? 0;
+            const coreDone = coreStage?.done ?? 0;
+            const corePct = coreTotal > 0 ? Math.min(100, Math.round((coreDone / coreTotal) * 100)) : 0;
+            const corePhase = coreStage?.phase || pipelineStatus?.compile?.me_core_phase || "";
+            return (
+              <div className="import-option-box" style={{ marginBottom: "14px" }} aria-label="阶段 A 编译进度">
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+                  <strong>阶段 A 实时编译进度（个人导入 & 方法论/世界观归纳）</strong>
+                  {corePhase && (
+                    <span className="badge-pill" data-tone="accent">
+                      {corePhase}
+                    </span>
+                  )}
+                </div>
+                <div className="mini-bars-list" style={{ borderTop: "none", paddingTop: 0 }}>
+                  {impTotal > 0 && (
+                    <div className="mini-bar-row">
+                      <span className="mini-bar-label">个人文档导入</span>
+                      <div className="hbar-track hbar-track-sm" role="progressbar" aria-label="个人文档导入进度" aria-valuenow={impDone} aria-valuemin={0} aria-valuemax={impTotal}>
+                        {impPct > 0 && <div className="hbar-fill-accent" style={{ width: `${impPct}%` }} />}
+                        {impStage?.status === "running" && impPct < 100 && <div className="hbar-fill-running hbar-fill-running-accent" />}
+                      </div>
+                      <span className="mini-bar-count tabular">{impDone}/{impTotal}</span>
+                    </div>
+                  )}
+                  <div className="mini-bar-row">
+                    <span className="mini-bar-label">方法论 / 世界观</span>
+                    <div className="hbar-track hbar-track-sm" role="progressbar" aria-label="方法论与世界观编译进度" aria-valuenow={coreDone} aria-valuemin={0} aria-valuemax={Math.max(coreTotal, 1)}>
+                      {corePct > 0 && <div className="hbar-fill-ok" style={{ width: `${corePct}%` }} />}
+                      {coreStage?.status === "running" && corePct < 100 && <div className="hbar-fill-running" />}
+                    </div>
+                    <span className="mini-bar-count tabular">{coreDone}/{Math.max(coreTotal, 1)}</span>
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
+
           <div className="field-group">
             <label className="field-label" htmlFor="wizard-owner-names">
               本人姓名与别名（用于访谈速记严格区分本人发言与主持人提问）
@@ -1163,12 +1226,12 @@ export function OnboardingWizardFlow({
           </div>
 
           <div className="platform-grid">
-            {CHANNEL_ORDER.map((pid) => {
+            {STEP3_CHANNEL_ORDER.map((pid) => {
               const plugin = pluginById.get(pid);
               const fallback = CHANNEL_FALLBACK_NAMES[pid];
               const displayName = plugin?.display_name ?? fallback.display_name;
               const stage = plugin?.stage ?? fallback.stage;
-              const enabled = plugin?.enabled ?? (pid === "rss");
+              const enabled = plugin?.enabled ?? false;
               const isSocial = SOCIAL_PLATFORMS.has(pid);
               const cred = credStatus[pid];
               const badge = formatCookieBadge(cred);
@@ -1194,11 +1257,6 @@ export function OnboardingWizardFlow({
                       {isSocial && (
                         <span className="badge-pill" data-tone={badge.tone}>
                           {badge.text}
-                        </span>
-                      )}
-                      {pid === "rss" && (
-                        <span className="badge-pill" data-tone={rssSources.total > 0 ? "ok" : "muted"}>
-                          {rssSources.total} 个源 · 仅抓标题
                         </span>
                       )}
                       {pid === "active_search" && (

@@ -351,3 +351,48 @@ async def test_parallel_wiki_compiler_runs_extraction_and_topics_concurrently(tm
     assert r2["reused"] == 4
     assert r2["updated_topics"] == []
     assert (router.extract_calls, router.compile_calls) == calls_before
+
+
+@pytest.mark.asyncio
+async def test_stage_a_reports_chunk_and_reduce_progress(tmp_path: Path):
+    coord = _make_coord(tmp_path)
+    # Create enough distinct self blocks to produce >= 2 map chunks (snippet ~200 chars, chunk threshold = 6000 chars)
+    for idx in range(3):
+        paras = [f"第{idx}-{p}段：我们持续坚持长期主义、控制杠杆、小步快跑与系统化复盘实验数据。" * 4 for p in range(20)]
+        ingest_document(
+            coord,
+            title=f"方法论访谈 {idx}",
+            body="\n\n".join(paras),
+            source_type="personal_speech",
+            channel="personal_speech",
+            origin_ref=f"speech/talk_{idx}.md",
+            is_self=True,
+        )
+
+    events: list[tuple[int, int, str]] = []
+
+    class ProgressRouter:
+        async def complete_json(self, prompt: str, schema_model: Any, **kwargs: Any) -> Any:
+            if schema_model is SelfMapExtract:
+                return SelfMapExtract(methods=["方法论A"], worldview_points=["世界观B"], focus_topics=[])
+            if schema_model is PersonalCoreOutput:
+                return PersonalCoreOutput(
+                    methodology_md="# 我的方法论\n\n核心原则。\n",
+                    worldview_md="# 我的世界观\n\n核心判断。\n",
+                )
+            raise AssertionError(f"Unexpected schema {schema_model}")
+
+    await synthesize_personal_core_drafts(
+        coord,
+        ProgressRouter(),  # type: ignore[arg-type]
+        on_progress=lambda d, t, p: events.append((d, t, p)),
+    )
+    assert len(events) >= 4
+    first_done, total_steps, _ = events[0]
+    assert first_done == 0
+    assert total_steps >= 3  # >= 2 map chunks + 1 reduce step
+    assert events[-1][0] == total_steps
+    assert events[-1][1] == total_steps
+    # Progress done is monotonically non-decreasing
+    done_seq = [e[0] for e in events]
+    assert done_seq == sorted(done_seq)

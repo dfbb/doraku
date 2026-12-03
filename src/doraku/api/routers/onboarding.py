@@ -369,7 +369,10 @@ async def import_opml_endpoint(
 ) -> dict[str, int]:
     xml_text = (await file.read()).decode("utf-8", errors="replace")
     try:
-        return import_opml(c.db, xml_text)
+        res = import_opml(c.db, xml_text)
+        if c.registry.get_source("rss") is not None:
+            c.registry.set_enabled("rss", True)
+        return res
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Invalid OPML: {exc}") from exc
 

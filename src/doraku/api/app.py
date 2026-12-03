@@ -348,7 +348,7 @@ def create_app(
         for bm_plugin in bookmark_plugins:
             st = cookie_store.platform_status(bm_plugin.plugin_id)
             init_status = "ready" if st["has_auth"] else "auth_required"
-            registry.register_source(bm_plugin, initial_status=init_status, default_enabled=False)
+            registry.register_source(bm_plugin, initial_status=init_status, default_enabled=bool(st["has_auth"]))
         registry.register_source(active_search_plugin, initial_status="ready", default_enabled=True)
         registry.register_widget("today_reading", "Today Reading Widget", stage="M3")
         registry.register_widget("pending_proposals", "Pending Proposals Widget", stage="M3")

@@ -1358,3 +1358,56 @@ async def test_get_status_empty_sources_completed_and_multisource_discovering(tm
     multi_crawl_stage = {s["stage"]: s for s in st_multi["stages"]}["crawl"]
     assert multi_crawl_stage["status"] == "running"
 
+
+@pytest.mark.asyncio
+async def test_stage_a_methodology_worldview_reports_live_compile_progress(tmp_path: Path):
+    _, db, coord, logger, bus, registry, rss_plugin = _make_env(tmp_path)
+    pdir = tmp_path / "personal"
+    (pdir / "think").mkdir(parents=True)
+    big_para = "长期主义与系统化方法论复盘记录。" * 100
+    for i in range(4):
+        (pdir / "think" / f"note_{i}.md").write_text(f"# 思考 {i}\n\n{big_para}\n\n{big_para}\n", encoding="utf-8")
+
+    in_reduce_gate = asyncio.Event()
+    release_reduce = asyncio.Event()
+
+    class _SlowStageARouter:
+        async def complete_json(self, prompt: str, schema: Any, **kwargs: Any) -> Any:
+            if schema is SelfMapExtract:
+                await asyncio.sleep(0.02)
+                return SelfMapExtract(methods=["方法A"], worldview_points=["世界观B"], focus_topics=[])
+            if schema is PersonalCoreOutput:
+                in_reduce_gate.set()
+                await release_reduce.wait()
+                return PersonalCoreOutput(
+                    methodology_md="# 我的方法论\n\n基于实验的迭代框架。\n",
+                    worldview_md="# 我的世界观\n\n技术周期判断。\n",
+                )
+            raise AssertionError(f"Unexpected schema {schema}")
+
+    orch = PipelineOrchestrator(db, coord, logger, bus, registry, rss_plugin, _SlowStageARouter(), crawl_lock=asyncio.Lock())
+    run_id = orch.start_personal_import(pdir, owner_names=["方汉"])
+
+    await asyncio.wait_for(in_reduce_gate.wait(), timeout=5.0)
+    mid = orch.get_status(run_id)
+    assert mid["compile"]["total"] >= 2
+    assert mid["compile"]["done"] >= 1
+    assert mid["compile"]["done"] < mid["compile"]["total"]
+    assert mid["compile"]["running"] is True
+    assert mid["compile"]["me_core_running"] is True
+    assert mid["compile"]["me_core_total"] >= 2
+    assert mid["compile"]["me_core_done"] >= 1
+    assert mid["compile"]["me_core_phase"]
+    core_stage = {s["stage"]: s for s in mid["stages"]}["draft_me_core"]
+    assert core_stage["status"] == "running"
+    assert core_stage["total"] == mid["compile"]["me_core_total"]
+    assert core_stage["done"] == mid["compile"]["me_core_done"]
+
+    release_reduce.set()
+    final = await orch.wait_for_run(run_id)
+    assert final["status"] == "awaiting_media"
+    assert final["compile"]["me_core_done"] == final["compile"]["me_core_total"]
+    assert final["compile"]["done"] == final["compile"]["total"]
+    assert final["compile"]["percent"] == 100.0
+    assert final["compile"]["running"] is False
+

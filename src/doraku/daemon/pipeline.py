@@ -315,10 +315,41 @@ class PipelineOrchestrator:
                 }
             )
 
+    @staticmethod
+    def _summarize_draft_core_progress(core_rows: list[Any]) -> tuple[int, int, int, bool, str]:
+        done = 0
+        total = 0
+        failed = 0
+        running = False
+        phase = ""
+        for cp in core_rows:
+            raw_detail = cp["detail_json"] if "detail_json" in cp.keys() else "{}"
+            try:
+                detail = json.loads(str(raw_detail or "{}"))
+                if not isinstance(detail, dict):
+                    detail = {}
+            except Exception:
+                detail = {}
+            step_total = max(1, int(detail.get("progress_total") or 1))
+            status = str(cp["status"])
+            if status in {"done", "skipped"}:
+                step_done = step_total
+            else:
+                step_done = min(step_total, max(0, int(detail.get("progress_done") or 0)))
+            total += step_total
+            done += step_done
+            if status == "failed":
+                failed += 1
+            if status == "running":
+                running = True
+            if detail.get("phase"):
+                phase = str(detail["phase"])
+        return done, total, failed, running, phase
+
     def _sync_run_counters(self, run_id: str, *, force_emit: bool = False) -> dict[str, Any]:
         with self.db.connect() as conn:
             rows = conn.execute(
-                "SELECT lane, stage, status FROM pipeline_checkpoints WHERE run_id = ?",
+                "SELECT lane, stage, status, detail_json FROM pipeline_checkpoints WHERE run_id = ?",
                 (run_id,),
             ).fetchall()
 
@@ -328,9 +359,24 @@ class PipelineOrchestrator:
             crawl_failed = sum(1 for r in crawl_items if r["status"] == "failed")
 
             compile_items = [r for r in rows if r["lane"] == "compile"]
-            compile_total = len(compile_items)
-            compile_done = sum(1 for r in compile_items if r["status"] in {"done", "skipped"})
-            compile_failed = sum(1 for r in compile_items if r["status"] == "failed")
+            core_items = [r for r in rows if r["stage"] == "draft_me_core"]
+            focus_items = [r for r in rows if r["stage"] == "draft_focus"]
+            me_core_done, me_core_total, me_core_failed, _, _ = self._summarize_draft_core_progress(core_items)
+            focus_total = len(focus_items)
+            focus_done = sum(1 for r in focus_items if r["status"] in {"done", "skipped"})
+            focus_failed = sum(1 for r in focus_items if r["status"] == "failed")
+
+            compile_total = len(compile_items) + me_core_total + focus_total
+            compile_done = (
+                sum(1 for r in compile_items if r["status"] in {"done", "skipped"})
+                + me_core_done
+                + focus_done
+            )
+            compile_failed = (
+                sum(1 for r in compile_items if r["status"] == "failed")
+                + me_core_failed
+                + focus_failed
+            )
 
             now = _utc_now_iso()
             conn.execute(
@@ -364,6 +410,7 @@ class PipelineOrchestrator:
                     "run_id": run_id,
                     "status": status_payload["status"],
                     "current_stage": status_payload["current_stage"],
+                    "stages": status_payload["stages"],
                     "crawl": status_payload["crawl"],
                     "compile": status_payload["compile"],
                 }
@@ -872,9 +919,54 @@ class PipelineOrchestrator:
             self._sync_run_counters(run_id)
 
     async def _execute_draft_me_core_cp(self, run_id: str) -> None:
-        self._update_checkpoint(run_id, "draft", "draft_me_core", "me_core", source_id="personal", status="running", error_msg="")
+        last_done = 0
+        last_total = 1
+        last_phase = "正在准备个人表达语料"
+        self._update_checkpoint(
+            run_id,
+            "draft",
+            "draft_me_core",
+            "me_core",
+            source_id="personal",
+            status="running",
+            error_msg="",
+            detail={
+                "title": "方法论与世界观草案",
+                "progress_done": last_done,
+                "progress_total": last_total,
+                "phase": last_phase,
+            },
+        )
+        self._sync_run_counters(run_id, force_emit=True)
+
+        def _on_progress(done_steps: int, total_steps: int, phase: str) -> None:
+            nonlocal last_done, last_total, last_phase
+            last_total = max(1, int(total_steps))
+            last_done = min(last_total, max(0, int(done_steps)))
+            last_phase = phase
+            self._update_checkpoint(
+                run_id,
+                "draft",
+                "draft_me_core",
+                "me_core",
+                source_id="personal",
+                status="running",
+                error_msg="",
+                detail={
+                    "title": "方法论与世界观草案",
+                    "progress_done": last_done,
+                    "progress_total": last_total,
+                    "phase": last_phase,
+                },
+            )
+            self._sync_run_counters(run_id, force_emit=True)
+
         try:
-            drafts = await synthesize_personal_core_drafts(self.coord, self.llm_router)
+            drafts = await synthesize_personal_core_drafts(
+                self.coord,
+                self.llm_router,
+                on_progress=_on_progress,
+            )
             self._update_checkpoint(
                 run_id,
                 "draft",
@@ -882,7 +974,14 @@ class PipelineOrchestrator:
                 "me_core",
                 source_id="personal",
                 status="done",
-                detail={"methodology": str(drafts["methodology"]), "worldview": str(drafts["worldview"])},
+                detail={
+                    "title": "方法论与世界观草案",
+                    "methodology": str(drafts["methodology"]),
+                    "worldview": str(drafts["worldview"]),
+                    "progress_done": last_total,
+                    "progress_total": last_total,
+                    "phase": "方法论与世界观草案已生成",
+                },
             )
         except Exception as exc:
             self._update_checkpoint(
@@ -893,8 +992,16 @@ class PipelineOrchestrator:
                 source_id="personal",
                 status="failed",
                 error_msg=_safe_error(exc),
+                detail={
+                    "title": "方法论与世界观草案",
+                    "progress_done": last_done,
+                    "progress_total": last_total,
+                    "phase": last_phase,
+                },
                 increment_retry=True,
             )
+        finally:
+            self._sync_run_counters(run_id, force_emit=True)
 
     async def _execute_rss_feed_cp(self, run_id: str, src_id: str, title: str) -> None:
         item_key = f"rss_feed:{src_id}"
@@ -1000,6 +1107,7 @@ class PipelineOrchestrator:
 
     async def _execute_draft_focus_cp(self, run_id: str) -> None:
         self._update_checkpoint(run_id, "draft", "draft_focus", "focus", status="running", error_msg="")
+        self._sync_run_counters(run_id, force_emit=True)
         try:
             focus_path = await synthesize_current_focus_draft(self.coord, self.llm_router)
             self._update_checkpoint(
@@ -1881,6 +1989,16 @@ class PipelineOrchestrator:
                     "total": 0,
                     "failed": 0,
                     "percent": 0.0,
+                    "running": False,
+                    "me_core_done": 0,
+                    "me_core_total": 0,
+                    "me_core_failed": 0,
+                    "me_core_running": False,
+                    "me_core_phase": "",
+                    "focus_done": 0,
+                    "focus_total": 0,
+                    "focus_failed": 0,
+                    "focus_running": False,
                     "rated_done": 0,
                     "rated_total": 0,
                     "rated_failed": 0,
@@ -1982,16 +2100,24 @@ class PipelineOrchestrator:
                 "discovering": is_disc,
             }
 
-        comp_done, comp_total, comp_failed = _count_group(compile_lane_cps)
+        wiki_done, wiki_total, wiki_failed = _count_group(compile_lane_cps)
+        wiki_running = any(c["status"] == "running" for c in compile_lane_cps)
         rated_done, rated_total, rated_failed = _count_group(rate_cps)
         ext_done, ext_total, ext_failed = _count_group(extract_cps)
         top_done, top_total, top_failed = _count_group(topic_cps)
-        comp_finished_empty = comp_total == 0 and run_row["status"] in {"completed", "completed_with_errors"}
-        comp_pct = round(comp_done * 100.0 / comp_total, 1) if comp_total > 0 else (100.0 if comp_finished_empty else 0.0)
 
         imp_done, imp_total, imp_failed = _count_group(import_cps)
-        core_done, core_total, core_failed = _count_group(core_cps)
+        me_core_done, me_core_total, me_core_failed, me_core_running, me_core_phase = self._summarize_draft_core_progress(core_cps)
         foc_done, foc_total, foc_failed = _count_group(focus_cps)
+        foc_running = any(c["status"] == "running" for c in focus_cps)
+
+        comp_done = wiki_done + me_core_done + foc_done
+        comp_total = wiki_total + me_core_total + foc_total
+        comp_failed = wiki_failed + me_core_failed + foc_failed
+        comp_running = wiki_running or me_core_running or foc_running
+        comp_finished_empty = comp_total == 0 and run_row["status"] in {"completed", "completed_with_errors"}
+        comp_pct = round(comp_done * 100.0 / comp_total, 1) if comp_total > 0 else (100.0 if comp_finished_empty else 0.0)
+        wiki_finished_empty = wiki_total == 0 and run_row["status"] in {"completed", "completed_with_errors"}
 
         stages = [
             {
@@ -2008,9 +2134,10 @@ class PipelineOrchestrator:
                 "label": "方法论/世界观",
                 "mode": "parallel",
                 "status": _stage_status(core_cps, fallback_done=bool(cfg.get("stage_a_done"))),
-                "done": core_done,
-                "total": core_total,
-                "failed": core_failed,
+                "done": me_core_done,
+                "total": me_core_total,
+                "failed": me_core_failed,
+                "phase": me_core_phase,
             },
             {
                 "stage": "crawl",
@@ -2034,10 +2161,10 @@ class PipelineOrchestrator:
                 "stage": "compile",
                 "label": "Wiki 编译",
                 "mode": "parallel",
-                "status": _stage_status(compile_lane_cps, fallback_done=comp_finished_empty),
-                "done": comp_done,
-                "total": comp_total,
-                "failed": comp_failed,
+                "status": _stage_status(compile_lane_cps, fallback_done=wiki_finished_empty),
+                "done": wiki_done,
+                "total": wiki_total,
+                "failed": wiki_failed,
             },
         ]
 
@@ -2084,6 +2211,16 @@ class PipelineOrchestrator:
                 "total": comp_total,
                 "failed": comp_failed,
                 "percent": comp_pct,
+                "running": comp_running,
+                "me_core_done": me_core_done,
+                "me_core_total": me_core_total,
+                "me_core_failed": me_core_failed,
+                "me_core_running": me_core_running,
+                "me_core_phase": me_core_phase,
+                "focus_done": foc_done,
+                "focus_total": foc_total,
+                "focus_failed": foc_failed,
+                "focus_running": foc_running,
                 "rated_done": rated_done,
                 "rated_total": rated_total,
                 "rated_failed": rated_failed,

@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+ProgressCallback = Callable[[int, int, str], None]
 
 import yaml
 from pydantic import BaseModel, Field
@@ -226,18 +229,36 @@ async def _map_self_blocks(
     rows: list[Any],
     router: LLMRouter,
     templates: dict[str, str],
+    *,
+    on_progress: ProgressCallback | None = None,
+    total_steps_offset: int = 0,
 ) -> tuple[list[str], list[str], list[str]]:
     formatted_lines = [
         f"[[{r['doc_id']}@v{r['version']}#{r['block_id']}]] ({r['title']}): {r['snippet']}"
         for r in rows
     ]
     chunks = _chunk_lines(formatted_lines, max_chars=6000)
+    total_chunks = len(chunks)
+    total_steps = total_chunks + max(0, total_steps_offset)
+    if on_progress is not None:
+        on_progress(0, max(1, total_steps), f"分片提炼中 (0/{total_chunks})")
+
     sem = asyncio.Semaphore(4)
+    completed_chunks = 0
 
     async def _map_chunk(chunk: str) -> SelfMapExtract:
+        nonlocal completed_chunks
         async with sem:
             prompt = f"{templates['cold_start_map']}\n\n{chunk}"
-            return await router.complete_json(prompt, SelfMapExtract, model_alias="batch", max_tokens=16384)
+            res = await router.complete_json(prompt, SelfMapExtract, model_alias="batch", max_tokens=16384)
+            completed_chunks += 1
+            if on_progress is not None:
+                on_progress(
+                    completed_chunks,
+                    max(1, total_steps),
+                    f"分片提炼中 ({completed_chunks}/{total_chunks})",
+                )
+            return res
 
     mapped_results = await asyncio.gather(*(_map_chunk(c) for c in chunks))
     all_methods: list[str] = []
@@ -316,14 +337,37 @@ def _save_focus_draft(
 async def synthesize_personal_core_drafts(
     coord: StorageCoordinator,
     router: LLMRouter,
+    *,
+    on_progress: ProgressCallback | None = None,
 ) -> dict[str, Path]:
     """Stage A: synthesize methodology.md and worldview.md strictly from self-authored blocks."""
     rows, self_doc_count = _query_self_blocks(coord)
     if not rows:
-        return _ensure_starter_core_drafts(coord, self_doc_count=self_doc_count)
+        drafts = _ensure_starter_core_drafts(coord, self_doc_count=self_doc_count)
+        if on_progress is not None:
+            on_progress(1, 1, "已初始化方法论与世界观起步草案")
+        return drafts
 
     templates = _load_templates()
-    all_methods, all_worldview, _ = await _map_self_blocks(rows, router, templates)
+    last_total_steps = 2
+    last_done_steps = 0
+
+    def _track(done: int, total: int, phase: str) -> None:
+        nonlocal last_total_steps, last_done_steps
+        last_done_steps = done
+        last_total_steps = max(1, total)
+        if on_progress is not None:
+            on_progress(done, last_total_steps, phase)
+
+    all_methods, all_worldview, _ = await _map_self_blocks(
+        rows,
+        router,
+        templates,
+        on_progress=_track,
+        total_steps_offset=1,
+    )
+    if on_progress is not None:
+        on_progress(last_done_steps, last_total_steps, "正在综合生成方法论与世界观草案")
     reduce_template = templates.get("cold_start_core_reduce") or templates["cold_start_reduce"]
     reduce_input = (
         f"{reduce_template}\n\n"
@@ -339,6 +383,8 @@ async def synthesize_personal_core_drafts(
     now_iso = datetime.now(timezone.utc).isoformat()
     drafts = _save_core_drafts(coord, reduced.methodology_md, reduced.worldview_md, now_iso)
     coord.rebuild_index_md()
+    if on_progress is not None:
+        on_progress(last_total_steps, last_total_steps, "方法论与世界观草案已生成")
     return drafts
 
 

@@ -55,9 +55,11 @@ async def upload_cookies_file(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     statuses = c.cookie_store.all_statuses()
-    # Refresh plugin statuses immediately after cookie import
+    # Refresh plugin statuses and auto-enable newly authenticated platforms immediately after cookie import
     for pid in imported:
         if c.registry.get_source(pid) is not None:
+            if statuses.get(pid, {}).get("has_auth"):
+                c.registry.set_enabled(pid, True)
             await c.registry.diagnose(pid)
     c.logger.log(
         "INFO",
@@ -106,8 +108,11 @@ async def sync_agent_reach_cookies(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    statuses = c.cookie_store.all_statuses()
     plugin_status: dict[str, Any] | None = None
     if c.registry.get_source(norm_platform) is not None:
+        if statuses.get(norm_platform, {}).get("has_auth"):
+            c.registry.set_enabled(norm_platform, True)
         report = await c.registry.diagnose(norm_platform)
         plugin_status = {
             "plugin_id": report.plugin_id,
@@ -118,7 +123,7 @@ async def sync_agent_reach_cookies(
     return {
         **res,
         "plugin_status": plugin_status,
-        "statuses": c.cookie_store.all_statuses(),
+        "statuses": statuses,
     }
 
 
