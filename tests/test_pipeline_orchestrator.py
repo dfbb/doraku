@@ -761,7 +761,7 @@ async def test_pipeline_failure_isolation_redacts_errors_and_retries_single_chec
     with db.connect() as conn:
         assert conn.execute("SELECT cursor_value FROM source_cursors WHERE source_id = 'zhihu'").fetchone() is None
 
-    # Retry only the failed item
+    # Retry only the failed item -> deferred source_cursors must commit and source health restore to healthy
     should_fail["zh:bad"] = False
     fetch_calls.clear()
     retried = await orch.retry_checkpoint(run_id2, "crawl_item", "zhihu:zh:bad")
@@ -770,6 +770,11 @@ async def test_pipeline_failure_isolation_redacts_errors_and_retries_single_chec
     assert retried["run"]["status"] == "completed"
     assert retried["run"]["crawl"]["done"] == 2
     assert retried["run"]["crawl"]["failed"] == 0
+    with db.connect() as conn:
+        cur = conn.execute("SELECT cursor_value FROM source_cursors WHERE source_id = 'zhihu'").fetchone()
+        src_row = conn.execute("SELECT health_status, last_error FROM sources WHERE id = 'zhihu'").fetchone()
+    assert cur is not None and cur["cursor_value"] == "zh_cur_2"
+    assert src_row is not None and src_row["health_status"] == "healthy" and src_row["last_error"] == ""
 
 
 @pytest.mark.asyncio
@@ -852,4 +857,311 @@ async def test_lifespan_auto_resumes_pipeline_and_sync_source_rss_is_headline_on
             with c.db.connect() as conn:
                 assert conn.execute("SELECT COUNT(*) FROM rss_entries").fetchone()[0] == 1
                 assert conn.execute("SELECT COUNT(*) FROM documents WHERE source_type = 'rss'").fetchone()[0] == 0
+
+
+@pytest.mark.asyncio
+async def test_start_media_pipeline_after_failed_stage_a_restart_does_not_deadlock(tmp_path: Path):
+    _, db, coord, logger, bus, registry, rss_plugin = _make_env(tmp_path)
+    now = datetime.now(timezone.utc).isoformat()
+    with db.connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO pipeline_runs(id, kind, status, config_json, current_stage, created_at, started_at, updated_at)
+            VALUES ('run_failed_stage_a', 'onboarding', 'awaiting_media', ?, 'awaiting_media', ?, ?, ?)
+            """,
+            (json.dumps({"sources": [], "media_started": False, "stage_a_done": True}), now, now, now),
+        )
+        conn.execute(
+            """
+            INSERT INTO pipeline_checkpoints(run_id, lane, stage, item_key, source_id, status, detail_json, error_msg, retry_count, updated_at)
+            VALUES ('run_failed_stage_a', 'draft', 'draft_me_core', 'me_core', 'personal', 'failed', '{}', 'LLM timeout', 1, ?)
+            """,
+            (now,),
+        )
+
+    tracker = {"crawl_in_flight": 0, "crawl_max_in_flight": 0, "crawl_last_finished_at": 0.0, "list_calls": [], "fetched_ids": []}
+    registry.register_source(
+        _StubSocialPlugin(
+            "zhihu",
+            [ItemRef(external_id="zh:rec1", title="Rec 1", url="https://zhuanlan.zhihu.com/p/rec1", source_id="zhihu")],
+            tracker,
+            delay=0.01,
+            next_cursor="zh_rec1",
+        ),
+        initial_status="ready",
+        default_enabled=True,
+    )
+
+    class _Router:
+        async def complete_json(self, prompt: str, schema: Any, **kwargs: Any) -> Any:
+            if schema is RatingOutput:
+                return RatingOutput(score=4, reason="ok")
+            if schema is DocumentExtractOutput:
+                import re
+                m = re.search(r"\[\[([A-Za-z0-9_]+)@v\d+#([^\]]+)\]\]", prompt)
+                cite = f"[[{m.group(1)}@v1#{m.group(2)}]]" if m else ""
+                return DocumentExtractOutput(topics=["ai"], key_facts=[f"Fact {cite}"], summary="s")
+            if schema is TopicCompileOutput:
+                import re
+                m = re.search(r"\[\[([A-Za-z0-9_]+@v\d+#[^\]]+)\]\]", prompt)
+                cite = f"[[{m.group(1)}]]" if m else ""
+                return TopicCompileOutput(title="AI", body_md=f"# AI\n\n- {cite}\n")
+            if schema is CurrentFocusOutput:
+                return CurrentFocusOutput(focus_current=["AI"])
+            if schema is RecommendRankOutput:
+                return RecommendRankOutput(items=[])
+            return ProposalCheckOutput(material_change=False)
+
+    # Fresh orchestrator after restart (empty _personal_tasks and _stage_a_events)
+    orch = PipelineOrchestrator(db, coord, logger, bus, registry, rss_plugin, _Router(), crawl_lock=asyncio.Lock())
+    rid = orch.start_media_pipeline(sources=["zhihu"])
+    assert rid == "run_failed_stage_a"
+    st = await asyncio.wait_for(orch.wait_for_run(rid), timeout=3.0)
+    assert st["status"] == "completed_with_errors"  # draft_me_core remains failed, but media + draft_focus ran without deadlock
+    assert st["crawl"]["done"] == 1
+    assert (coord.vault_dir / "wiki" / "me" / "focus.md").exists()
+
+
+@pytest.mark.asyncio
+async def test_start_media_pipeline_restarts_stale_db_run_and_rejects_mismatched_active_sources(tmp_path: Path):
+    _, db, coord, logger, bus, registry, rss_plugin = _make_env(tmp_path)
+    now = datetime.now(timezone.utc).isoformat()
+    with db.connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO pipeline_runs(id, kind, status, config_json, current_stage, created_at, started_at, updated_at)
+            VALUES ('run_stale', 'onboarding', 'running', ?, 'crawl', ?, ?, ?)
+            """,
+            (json.dumps({"sources": ["zhihu"], "media_started": True, "stage_a_done": True}), now, now, now),
+        )
+
+    tracker = {"crawl_in_flight": 0, "crawl_max_in_flight": 0, "crawl_last_finished_at": 0.0, "list_calls": [], "fetched_ids": []}
+    registry.register_source(
+        _StubSocialPlugin(
+            "zhihu",
+            [ItemRef(external_id="zh:stale1", title="Stale 1", url="https://zhuanlan.zhihu.com/p/stale1", source_id="zhihu")],
+            tracker,
+            delay=0.05,
+            next_cursor="zh_stale1",
+        ),
+        initial_status="ready",
+        default_enabled=True,
+    )
+    registry.register_source(
+        _StubSocialPlugin("weibo", [], tracker, delay=0.01, next_cursor="wb0"),
+        initial_status="ready",
+        default_enabled=True,
+    )
+
+    class _Router:
+        async def complete_json(self, prompt: str, schema: Any, **kwargs: Any) -> Any:
+            if schema is RatingOutput:
+                return RatingOutput(score=4, reason="ok")
+            if schema is DocumentExtractOutput:
+                import re
+                m = re.search(r"\[\[([A-Za-z0-9_]+)@v\d+#([^\]]+)\]\]", prompt)
+                cite = f"[[{m.group(1)}@v1#{m.group(2)}]]" if m else ""
+                return DocumentExtractOutput(topics=["ai"], key_facts=[f"Fact {cite}"], summary="s")
+            if schema is TopicCompileOutput:
+                import re
+                m = re.search(r"\[\[([A-Za-z0-9_]+@v\d+#[^\]]+)\]\]", prompt)
+                cite = f"[[{m.group(1)}]]" if m else ""
+                return TopicCompileOutput(title="AI", body_md=f"# AI\n\n- {cite}\n")
+            if schema is CurrentFocusOutput:
+                return CurrentFocusOutput(focus_current=["AI"])
+            if schema is RecommendRankOutput:
+                return RecommendRankOutput(items=[])
+            return ProposalCheckOutput(material_change=False)
+
+    orch = PipelineOrchestrator(db, coord, logger, bus, registry, rss_plugin, _Router(), crawl_lock=asyncio.Lock())
+    # Even though DB says running/media_started=True with same sources, _media_tasks is empty -> must launch!
+    rid = orch.start_media_pipeline(sources=["zhihu"])
+    assert rid == "run_stale"
+    assert rid in orch._media_tasks and not orch._media_tasks[rid].done()
+    # While active, same sources returns idempotently, different sources raises RuntimeError
+    assert orch.start_media_pipeline(sources=["zhihu"]) == rid
+    with pytest.raises(RuntimeError, match="already has active media crawl"):
+        orch.start_media_pipeline(sources=["weibo"])
+
+    st = await asyncio.wait_for(orch.wait_for_run(rid), timeout=3.0)
+    assert st["status"] == "completed"
+    assert st["crawl"]["done"] == 1
+
+
+@pytest.mark.asyncio
+async def test_resume_unfinished_runs_reuses_live_personal_stage_a_event(tmp_path: Path):
+    _, db, coord, logger, bus, registry, rss_plugin = _make_env(tmp_path)
+    personal_dir = tmp_path / "personal"
+    (personal_dir / "think").mkdir(parents=True)
+    (personal_dir / "think" / "note.md").write_text("个人思考原理。\n", encoding="utf-8")
+
+    tracker = {"crawl_in_flight": 0, "crawl_max_in_flight": 0, "crawl_last_finished_at": 0.0, "list_calls": [], "fetched_ids": []}
+    registry.register_source(
+        _StubSocialPlugin(
+            "zhihu",
+            [ItemRef(external_id="zh:ev1", title="Event 1", url="https://zhuanlan.zhihu.com/p/ev1", source_id="zhihu")],
+            tracker,
+            delay=0.01,
+            next_cursor="zh_ev1",
+        ),
+        initial_status="ready",
+        default_enabled=True,
+    )
+
+    ts: dict[str, float] = {}
+
+    class _Router:
+        async def complete_json(self, prompt: str, schema: Any, **kwargs: Any) -> Any:
+            if schema is SelfMapExtract:
+                return SelfMapExtract(methods=["方法"], worldview_points=["观点"], focus_topics=["AI"])
+            if schema is PersonalCoreOutput:
+                await asyncio.sleep(0.12)
+                with db.connect() as conn:
+                    row = conn.execute("SELECT id FROM documents WHERE is_self = 1 LIMIT 1").fetchone()
+                cite = f"[[{row['id']}@v1#p01]]"
+                ts["stage_a_done"] = time.monotonic()
+                return PersonalCoreOutput(methodology_md=f"# 方法\n- {cite}\n", worldview_md=f"# 世界观\n- {cite}\n")
+            if schema is CurrentFocusOutput:
+                ts["stage_b_start"] = time.monotonic()
+                return CurrentFocusOutput(focus_current=["AI"])
+            if schema is RatingOutput:
+                return RatingOutput(score=4, reason="ok")
+            if schema is DocumentExtractOutput:
+                import re
+                m = re.search(r"\[\[([A-Za-z0-9_]+)@v\d+#([^\]]+)\]\]", prompt)
+                cite = f"[[{m.group(1)}@v1#{m.group(2)}]]" if m else ""
+                return DocumentExtractOutput(topics=["ai"], key_facts=[f"Fact {cite}"], summary="s")
+            if schema is TopicCompileOutput:
+                import re
+                m = re.search(r"\[\[([A-Za-z0-9_]+@v\d+#[^\]]+)\]\]", prompt)
+                cite = f"[[{m.group(1)}]]" if m else ""
+                return TopicCompileOutput(title="AI", body_md=f"# AI\n\n- {cite}\n")
+            if schema is RecommendRankOutput:
+                return RecommendRankOutput(items=[])
+            return ProposalCheckOutput(material_change=False)
+
+    orch = PipelineOrchestrator(db, coord, logger, bus, registry, rss_plugin, _Router(), crawl_lock=asyncio.Lock())
+    rid = orch.start_personal_import(personal_dir, owner_names=["方汉"])
+    await asyncio.sleep(0.02)
+    # Mark media_started=True in DB while _personal_tasks[rid] is live, then invoke resume_unfinished_runs
+    orch._update_run_config(rid, sources=["zhihu"], media_started=True)
+    orig_ev = orch._stage_a_events[rid]
+    resumed = await asyncio.wait_for(orch.resume_unfinished_runs(), timeout=3.0)
+    assert rid in resumed
+    assert orch._stage_a_events[rid] is orig_ev
+    st = await asyncio.wait_for(orch.wait_for_run(rid), timeout=3.0)
+    assert st["status"] == "completed"
+    assert ts["stage_b_start"] >= ts["stage_a_done"]
+
+
+@pytest.mark.asyncio
+async def test_collect_affected_topics_does_not_recompile_when_explicitly_empty(tmp_path: Path):
+    _, db, coord, logger, bus, registry, rss_plugin = _make_env(tmp_path)
+    doc = ingest_document(
+        coord,
+        title="Already Compiled",
+        body="Body paragraph.",
+        source_type="zhihu",
+        channel="zhihu",
+        origin_ref="https://zhuanlan.zhihu.com/p/compiled",
+        canonical_url="https://zhuanlan.zhihu.com/p/compiled",
+    )
+    coord.save_wiki_page(
+        "wiki/topics/ai.md",
+        {"id": "topic_ai", "title": "AI", "status": "active"},
+        f"# AI\n\n- Fact [[{doc.doc_id}@v1#p01]]\n",
+        validate_refs=True,
+    )
+    now = datetime.now(timezone.utc).isoformat()
+    with db.connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO extraction_snapshots(doc_id, doc_hash, prompt_ver, model, extracted_json, created_at)
+            VALUES (?, 'h_done', 'v1', 'batch', ?, ?)
+            """,
+            (doc.doc_id, json.dumps({"doc_id": doc.doc_id, "topics": ["ai"], "compiled_topics": ["ai"], "key_facts": []}), now),
+        )
+        conn.execute(
+            """
+            INSERT INTO pipeline_runs(id, kind, status, config_json, current_stage, created_at, started_at, updated_at)
+            VALUES ('run_no_recomp', 'sync_and_compile', 'running', ?, 'compile', ?, ?, ?)
+            """,
+            (json.dumps({"sources": [], "media_started": True, "stage_a_done": True}), now, now, now),
+        )
+        conn.execute(
+            """
+            INSERT INTO pipeline_checkpoints(run_id, lane, stage, item_key, source_id, status, detail_json, error_msg, retry_count, updated_at)
+            VALUES ('run_no_recomp', 'compile', 'rate', ?, 'zhihu', 'done', '{}', '', 0, ?)
+            """,
+            (doc.doc_id, now),
+        )
+        conn.execute(
+            """
+            INSERT INTO pipeline_checkpoints(run_id, lane, stage, item_key, source_id, status, detail_json, error_msg, retry_count, updated_at)
+            VALUES ('run_no_recomp', 'compile', 'extract', ?, 'zhihu', 'done', ?, '', 0, ?)
+            """,
+            (doc.doc_id, json.dumps({"topics": ["ai"], "affected_topics": []}), now),
+        )
+
+    class _NoTopicCompileRouter:
+        async def complete_json(self, prompt: str, schema: Any, **kwargs: Any) -> Any:
+            if schema is TopicCompileOutput:
+                raise AssertionError("TopicCompileOutput must NOT be invoked when affected_topics is []")
+            if schema is CurrentFocusOutput:
+                return CurrentFocusOutput(focus_current=["AI"])
+            if schema is RecommendRankOutput:
+                return RecommendRankOutput(items=[])
+            return ProposalCheckOutput(material_change=False)
+
+    orch = PipelineOrchestrator(db, coord, logger, bus, registry, rss_plugin, _NoTopicCompileRouter(), crawl_lock=asyncio.Lock())
+    assert orch._collect_affected_topics("run_no_recomp") == []
+    await orch.resume_unfinished_runs(run_id="run_no_recomp")
+    st = orch.get_status("run_no_recomp")
+    assert st["status"] == "completed"
+    assert st["compile"]["topics_total"] == 0
+
+
+@pytest.mark.asyncio
+async def test_crawl_bookmark_source_redacts_secrets_in_sources_last_error(tmp_path: Path):
+    _, db, coord, logger, bus, registry, rss_plugin = _make_env(tmp_path)
+
+    class _LeakyErrorZhihu:
+        plugin_id = "zhihu"
+        display_name = "Zhihu"
+        stage = "M2"
+
+        async def check_health(self) -> HealthReport:
+            return HealthReport(plugin_id="zhihu", status="auth_required")
+
+        async def list_new_items(self, cursor: str | None) -> ListResult:
+            return ListResult(
+                outcome=SyncOutcome.AUTH_EXPIRED,
+                items=[],
+                errors=[{"error": "HTTP 401 Authorization: Bearer sk-live-secret999 cookie=Z_C0_SECRET"}],
+            )
+
+        async def fetch_item_content(self, item: ItemRef) -> FetchedContent:
+            raise AssertionError("Should not fetch when listing fails")
+
+    registry.register_source(_LeakyErrorZhihu(), initial_status="ready", default_enabled=True)
+
+    class _Router:
+        async def complete_json(self, prompt: str, schema: Any, **kwargs: Any) -> Any:
+            if schema is CurrentFocusOutput:
+                return CurrentFocusOutput(focus_current=["AI"])
+            if schema is RecommendRankOutput:
+                return RecommendRankOutput(items=[])
+            return ProposalCheckOutput(material_change=False)
+
+    orch = PipelineOrchestrator(db, coord, logger, bus, registry, rss_plugin, _Router(), crawl_lock=asyncio.Lock())
+    rid = orch.start_media_pipeline(sources=["zhihu"])
+    st = await orch.wait_for_run(rid)
+    assert st["status"] == "completed_with_errors"
+    with db.connect() as conn:
+        src_row = conn.execute("SELECT health_status, last_error FROM sources WHERE id = 'zhihu'").fetchone()
+    assert src_row is not None
+    assert src_row["health_status"] == "degraded"
+    assert "sk-live-secret999" not in src_row["last_error"]
+    assert "Z_C0_SECRET" not in src_row["last_error"]
+    assert "[REDACTED]" in src_row["last_error"]
 

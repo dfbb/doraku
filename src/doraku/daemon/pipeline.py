@@ -371,9 +371,15 @@ class PipelineOrchestrator:
             return status_payload
         return {}
 
-    def _ensure_stage_a_event(self, run_id: str, *, set_immediately: bool = False) -> asyncio.Event:
+    def _ensure_stage_a_event(
+        self,
+        run_id: str,
+        *,
+        reset_pending: bool = False,
+        set_immediately: bool = False,
+    ) -> asyncio.Event:
         ev = self._stage_a_events.get(run_id)
-        if ev is None:
+        if ev is None or reset_pending:
             ev = asyncio.Event()
             self._stage_a_events[run_id] = ev
         if set_immediately:
@@ -459,8 +465,7 @@ class PipelineOrchestrator:
         )
         self._sync_run_counters(resolved_run_id, force_emit=True)
 
-        ev = asyncio.Event()
-        self._stage_a_events[resolved_run_id] = ev
+        self._ensure_stage_a_event(resolved_run_id, reset_pending=True, set_immediately=False)
         loop = asyncio.get_running_loop()
         task = loop.create_task(self._run_personal_and_stage_a(resolved_run_id, retry_failed=True))
         self._register_task(self._personal_tasks, resolved_run_id, task)
@@ -498,11 +503,13 @@ class PipelineOrchestrator:
             resolved_run_id = str(target_row["id"])
             cfg = json.loads(str(target_row["config_json"] or "{}"))
             active_media = self._media_tasks.get(resolved_run_id)
-            if cfg.get("media_started") and target_row["status"] == "running" and (
-                (active_media is not None and not active_media.done())
-                or cfg.get("sources") == ordered_sources
-            ):
-                return resolved_run_id
+            if active_media is not None and not active_media.done():
+                existing_sources = _order_sources(list(cfg.get("sources") or []))
+                if existing_sources == ordered_sources:
+                    return resolved_run_id
+                raise RuntimeError(
+                    f"Pipeline run {resolved_run_id} already has active media crawl for sources {existing_sources}"
+                )
 
             cfg.update(
                 {
@@ -584,13 +591,10 @@ class PipelineOrchestrator:
             detail={"title": "每日推荐与提案收尾"},
         )
 
-        # Ensure Stage A barrier event exists and reflects current Stage A status
-        stage_a_cp = self._get_checkpoint(resolved_run_id, "draft_me_core", "me_core")
+        # Only wait on Stage A if a personal import/Stage A task is actively running in this process.
         personal_task = self._personal_tasks.get(resolved_run_id)
-        stage_a_already_done = stage_a_cp is None or (
-            stage_a_cp["status"] == "done" and (personal_task is None or personal_task.done())
-        )
-        self._ensure_stage_a_event(resolved_run_id, set_immediately=stage_a_already_done)
+        has_live_personal = personal_task is not None and not personal_task.done()
+        self._ensure_stage_a_event(resolved_run_id, set_immediately=not has_live_personal)
         self._sync_run_counters(resolved_run_id, force_emit=True)
 
         loop = asyncio.get_running_loop()
@@ -700,19 +704,21 @@ class PipelineOrchestrator:
                 self._finalize_run_status(rid)
                 continue
 
-            ev = asyncio.Event()
-            if not has_personal_work:
-                ev.set()
-            self._stage_a_events[rid] = ev
+            existing_p = self._personal_tasks.get(rid)
+            has_live_personal = existing_p is not None and not existing_p.done()
+            if has_live_personal:
+                self._ensure_stage_a_event(rid, set_immediately=False)
+            elif has_personal_work:
+                self._ensure_stage_a_event(rid, reset_pending=True, set_immediately=False)
+            else:
+                self._ensure_stage_a_event(rid, set_immediately=True)
 
             launched_any = False
-            if has_personal_work:
-                existing_p = self._personal_tasks.get(rid)
-                if existing_p is None or existing_p.done():
-                    p_task = loop.create_task(self._run_personal_and_stage_a(rid, retry_failed=retry_failed))
-                    self._register_task(self._personal_tasks, rid, p_task)
-                    tasks_to_await.append(p_task)
-                    launched_any = True
+            if has_personal_work and not has_live_personal:
+                p_task = loop.create_task(self._run_personal_and_stage_a(rid, retry_failed=retry_failed))
+                self._register_task(self._personal_tasks, rid, p_task)
+                tasks_to_await.append(p_task)
+                launched_any = True
 
             if has_media_work:
                 existing_m = self._media_tasks.get(rid)
@@ -1239,8 +1245,9 @@ class PipelineOrchestrator:
                     SyncOutcome.CONTENT_FETCH_FAILED,
                     SyncOutcome.UNAVAILABLE,
                 }:
-                    err_msg = list_res.errors[0].get("error", list_res.outcome.value) if list_res.errors else list_res.outcome.value
-                    _mark_source_health(self.db, platform, platform, plugin.display_name, "degraded", str(err_msg))
+                    raw_err = list_res.errors[0].get("error", list_res.outcome.value) if list_res.errors else list_res.outcome.value
+                    safe_err = _safe_error(str(raw_err))
+                    _mark_source_health(self.db, platform, platform, plugin.display_name, "degraded", safe_err)
                     self._update_checkpoint(
                         run_id,
                         "crawl",
@@ -1248,7 +1255,7 @@ class PipelineOrchestrator:
                         platform,
                         source_id=platform,
                         status="failed",
-                        error_msg=str(err_msg),
+                        error_msg=safe_err,
                         increment_retry=True,
                     )
                     self._sync_run_counters(run_id, force_emit=True)
@@ -1351,6 +1358,14 @@ class PipelineOrchestrator:
                 await self._maybe_enqueue_doc(run_id, doc_id, platform, compile_queue, queued_doc_ids, retry_failed=retry_failed)
 
         # Commit source cursor ONLY when every item for this platform succeeded and list wasn't truncated
+        self._try_commit_bookmark_source_cursor(run_id, platform, plugin)
+
+    def _try_commit_bookmark_source_cursor(self, run_id: str, platform: str, plugin: Any) -> None:
+        """Commit deferred next_cursor and restore source health once all items are done and untruncated."""
+        list_cp = self._get_checkpoint(run_id, "crawl_list", platform)
+        if list_cp is None or list_cp["status"] != "done":
+            return
+        list_detail: dict[str, Any] = json.loads(str(list_cp["detail_json"] or "{}"))
         with self.db.connect() as conn:
             statuses = [
                 str(r["status"])
@@ -1359,7 +1374,9 @@ class PipelineOrchestrator:
                     (run_id, platform),
                 ).fetchall()
             ]
-        all_done = all(st in {"done", "skipped"} for st in statuses)
+        all_done = bool(statuses) and all(st in {"done", "skipped"} for st in statuses)
+        if not statuses:
+            return
         failed_cnt = sum(1 for st in statuses if st == "failed")
         next_cursor = str(list_detail.get("next_cursor") or "")
         truncated = bool(list_detail.get("truncated", False))
@@ -1372,21 +1389,34 @@ class PipelineOrchestrator:
                 plugin.display_name,
                 next_cursor,
                 health_status="healthy",
+                last_error="",
             )
-        else:
-            reason = (
-                f"{failed_cnt} items pending retry"
-                if failed_cnt > 0
-                else ("batch truncated at limit; cursor deferred" if truncated else "partial listing; cursor deferred")
-            )
+            return
+
+        if failed_cnt > 0:
             _mark_source_health(
                 self.db,
                 platform,
                 platform,
                 plugin.display_name,
-                "degraded" if failed_cnt > 0 else "healthy",
-                reason,
+                "degraded",
+                f"{failed_cnt} items pending retry",
             )
+            return
+
+        reason = (
+            "batch truncated at limit; cursor deferred"
+            if truncated
+            else ("partial listing; cursor deferred" if list_outcome == SyncOutcome.PARTIAL_SUCCESS.value else "")
+        )
+        _mark_source_health(
+            self.db,
+            platform,
+            platform,
+            plugin.display_name,
+            "healthy",
+            reason,
+        )
 
     async def _maybe_enqueue_doc(
         self,
@@ -1618,8 +1648,12 @@ class PipelineOrchestrator:
             ).fetchall()
             for r in rows:
                 detail = json.loads(str(r["detail_json"] or "{}"))
-                raw_topics = detail.get("affected_topics") or detail.get("topics") or []
-                if not raw_topics:
+                if "affected_topics" in detail and isinstance(detail["affected_topics"], list):
+                    raw_topics = detail["affected_topics"]
+                elif "topics" in detail and isinstance(detail["topics"], list):
+                    raw_topics = detail["topics"]
+                else:
+                    raw_topics = []
                     snap_row = conn.execute(
                         "SELECT extracted_json FROM extraction_snapshots WHERE doc_id = ? ORDER BY id DESC LIMIT 1",
                         (r["item_key"],),
@@ -1704,6 +1738,7 @@ class PipelineOrchestrator:
                     item = _deserialize_item_ref(detail.get("item_ref") or {})
                     async with self.crawl_lock:
                         doc_id = await self._execute_bookmark_item_cp(run_id, source_id, plugin, item_key, item)
+                        self._try_commit_bookmark_source_cursor(run_id, source_id, plugin)
                     if doc_id:
                         q_single: asyncio.Queue[str | None] = asyncio.Queue()
                         await self._maybe_enqueue_doc(run_id, doc_id, source_id, q_single, set(), retry_failed=True)
