@@ -32,7 +32,11 @@ async def get_health(request: Request, c: DorakuContainer = Depends(get_containe
     with c.db.connect() as conn:
         docs = conn.execute("SELECT COUNT(*) FROM documents").fetchone()[0]
         pending_props = conn.execute("SELECT COUNT(*) FROM proposals WHERE status = 'pending'").fetchone()[0]
-        running_jobs = conn.execute("SELECT COUNT(*) FROM jobs WHERE status IN ('queued', 'running')").fetchone()[0]
+        running_legacy_jobs = conn.execute("SELECT COUNT(*) FROM jobs WHERE status IN ('queued', 'running')").fetchone()[0]
+        running_pipeline_runs = conn.execute(
+            "SELECT COUNT(*) FROM pipeline_runs WHERE status = 'running'"
+        ).fetchone()[0]
+        running_jobs = running_legacy_jobs + running_pipeline_runs
         degraded_sources = conn.execute(
             "SELECT COUNT(*) FROM sources WHERE enabled = 1 AND health_status = 'degraded'"
         ).fetchone()[0]
@@ -43,6 +47,7 @@ async def get_health(request: Request, c: DorakuContainer = Depends(get_containe
         "pending_proposals": pending_props,
         "running_jobs": running_jobs,
         "degraded_sources": degraded_sources,
+        "wizard_completed": c.db.is_wizard_completed(c.cfg.vault_dir),
     }
 
 

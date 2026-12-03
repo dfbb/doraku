@@ -24,6 +24,7 @@ from doraku.api.routers import (
     feed,
     jobs_logs,
     onboarding,
+    pipeline as pipeline_router,
     proposals,
     sources_m2,
     system,
@@ -403,6 +404,7 @@ def create_app(
     app.include_router(system.router)
     app.include_router(sources_m2.router)
     app.include_router(onboarding.router)
+    app.include_router(pipeline_router.router)
     app.include_router(feed.router)
     app.include_router(wiki.router)
     app.include_router(proposals.router)
