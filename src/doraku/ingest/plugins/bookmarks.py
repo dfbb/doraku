@@ -82,6 +82,14 @@ def _epoch_to_date(ts: Any) -> str | None:
         return None
 
 
+def _safe_json_dict(resp: httpx.Response) -> dict[str, Any] | None:
+    try:
+        parsed = resp.json()
+    except Exception:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
 def _clean_html(raw_html: str) -> str:
     if not raw_html:
         return ""
@@ -270,23 +278,49 @@ class ZhihuBookmarkPlugin(BookmarkSourcePlugin):
                     return ListResult(outcome=SyncOutcome.AUTH_EXPIRED, next_cursor=prev_cursor, errors=[{"plugin_id": "zhihu", "error": f"HTTP {me_resp.status_code}"}])
                 if me_resp.status_code in {429, 503}:
                     return ListResult(outcome=SyncOutcome.RATE_LIMITED, next_cursor=prev_cursor, errors=[{"plugin_id": "zhihu", "error": f"HTTP {me_resp.status_code}"}])
-                me_data = me_resp.json()
+                if me_resp.status_code != 200:
+                    return ListResult(outcome=SyncOutcome.CONTENT_FETCH_FAILED, next_cursor=prev_cursor, errors=[{"plugin_id": "zhihu", "error": f"Zhihu /me HTTP {me_resp.status_code}"}])
+                me_data = _safe_json_dict(me_resp)
+                if me_data is None:
+                    return ListResult(outcome=SyncOutcome.CONTENT_FETCH_FAILED, next_cursor=prev_cursor, errors=[{"plugin_id": "zhihu", "error": f"Zhihu /me returned non-JSON (HTTP {me_resp.status_code})"}])
                 url_token = str(me_data.get("url_token") or "").strip()
                 if not url_token:
                     return ListResult(outcome=SyncOutcome.AUTH_EXPIRED, next_cursor=prev_cursor, errors=[{"plugin_id": "zhihu", "error": "Zhihu session missing url_token"}])
 
-                coll_resp = await client.get(
+                # Real Zhihu serves /api/v4/people/{ut}/collections and /api/v4/members/{ut}/favlists
+                # (while /members/{ut}/collections returns 404 HTML on current Zhihu).
+                coll_candidates = (
+                    f"https://www.zhihu.com/api/v4/people/{quote(url_token)}/collections",
+                    f"https://www.zhihu.com/api/v4/members/{quote(url_token)}/favlists",
                     f"https://www.zhihu.com/api/v4/members/{quote(url_token)}/collections",
-                    params={"limit": 20, "offset": 0},
                 )
-                if coll_resp.status_code in {401, 403}:
-                    return ListResult(outcome=SyncOutcome.AUTH_EXPIRED, next_cursor=prev_cursor, errors=[{"plugin_id": "zhihu", "error": f"HTTP {coll_resp.status_code}"}])
-                collections = (coll_resp.json() or {}).get("data") or []
+                coll_payload: dict[str, Any] | None = None
+                last_coll_status = 0
+                for coll_url in coll_candidates:
+                    coll_resp = await client.get(coll_url, params={"limit": 20, "offset": 0})
+                    last_coll_status = coll_resp.status_code
+                    if coll_resp.status_code in {401, 403}:
+                        return ListResult(outcome=SyncOutcome.AUTH_EXPIRED, next_cursor=prev_cursor, errors=[{"plugin_id": "zhihu", "error": f"HTTP {coll_resp.status_code}"}])
+                    if coll_resp.status_code in {429, 503}:
+                        return ListResult(outcome=SyncOutcome.RATE_LIMITED, next_cursor=prev_cursor, errors=[{"plugin_id": "zhihu", "error": f"HTTP {coll_resp.status_code}"}])
+                    if coll_resp.status_code == 200:
+                        parsed_coll = _safe_json_dict(coll_resp)
+                        if parsed_coll is not None and isinstance(parsed_coll.get("data"), list):
+                            coll_payload = parsed_coll
+                            break
+                if coll_payload is None:
+                    err_msg = f"Zhihu collections endpoint unavailable (HTTP {last_coll_status})"
+                    self.logger.log("WARN", "ingest.bookmarks.zhihu", err_msg, plugin_id="zhihu", detail={"http_status": last_coll_status})
+                    return ListResult(outcome=SyncOutcome.CONTENT_FETCH_FAILED, next_cursor=prev_cursor, errors=[{"plugin_id": "zhihu", "error": err_msg}])
+
+                collections = coll_payload.get("data") or []
                 bucket_cursors = _decode_bucket_cursors(prev_cursor)
                 next_cursors = dict(bucket_cursors)
                 legacy_cursor = bucket_cursors.get("__legacy__")
                 coll_errors: list[dict[str, Any]] = []
                 for coll in collections:
+                    if not isinstance(coll, dict):
+                        continue
                     cid = str(coll.get("id") or "")
                     ctitle = str(coll.get("title") or cid)
                     if allowed_cids and cid not in allowed_cids:
@@ -300,10 +334,18 @@ class ZhihuBookmarkPlugin(BookmarkSourcePlugin):
                     if items_resp.status_code != 200:
                         coll_errors.append({"plugin_id": "zhihu", "collection_id": cid, "error": f"HTTP {items_resp.status_code}"})
                         continue
+                    items_payload = _safe_json_dict(items_resp)
+                    if items_payload is None:
+                        coll_errors.append({"plugin_id": "zhihu", "collection_id": cid, "error": "Non-JSON response from collection items"})
+                        continue
                     bucket_prev = bucket_cursors.get(cid) or legacy_cursor
                     bucket_first: str | None = None
-                    for entry in (items_resp.json() or {}).get("data") or []:
+                    for entry in items_payload.get("data") or []:
+                        if not isinstance(entry, dict):
+                            continue
                         content = entry.get("content") or {}
+                        if not isinstance(content, dict):
+                            continue
                         ctype = str(content.get("type") or "answer")
                         obj_id = str(content.get("id") or "")
                         if not obj_id:
@@ -331,7 +373,12 @@ class ZhihuBookmarkPlugin(BookmarkSourcePlugin):
                                 title=title,
                                 url=url,
                                 source_id="zhihu",
-                                published_at=_epoch_to_date(content.get("updated_time") or entry.get("created")),
+                                published_at=_epoch_to_date(
+                                    content.get("updated_time")
+                                    or content.get("updated")
+                                    or content.get("created")
+                                    or entry.get("created")
+                                ),
                                 summary=_clean_html(html_body)[:400],
                                 author=author,
                                 metadata={
@@ -347,7 +394,13 @@ class ZhihuBookmarkPlugin(BookmarkSourcePlugin):
                     if bucket_first:
                         next_cursors[cid] = bucket_first
         except Exception as exc:
-            self.logger.log("WARN", "ingest.bookmarks.zhihu", f"list failed: {type(exc).__name__}", plugin_id="zhihu")
+            self.logger.log(
+                "WARN",
+                "ingest.bookmarks.zhihu",
+                f"list failed: {type(exc).__name__}",
+                plugin_id="zhihu",
+                detail={"error": str(exc)[:200]},
+            )
             return ListResult(outcome=SyncOutcome.CONTENT_FETCH_FAILED, next_cursor=prev_cursor, errors=[{"plugin_id": "zhihu", "error": str(exc)[:200]}])
 
         if coll_errors and not items:
@@ -432,9 +485,18 @@ class XBookmarkPlugin(BookmarkSourcePlugin):
                     return ListResult(outcome=SyncOutcome.AUTH_EXPIRED, next_cursor=prev_cursor, errors=[{"plugin_id": "x", "error": f"HTTP {resp.status_code}"}])
                 if resp.status_code in {429, 503}:
                     return ListResult(outcome=SyncOutcome.RATE_LIMITED, next_cursor=prev_cursor, errors=[{"plugin_id": "x", "error": f"HTTP {resp.status_code}"}])
+                if resp.status_code == 404:
+                    err_msg = (
+                        "HTTP 404: X GraphQL Bookmarks queryId expired; update "
+                        "graphql_bookmarks_query_id in plugin config or run agent-reach login twitter"
+                    )
+                    self.logger.log("WARN", "ingest.bookmarks.x", err_msg, plugin_id="x", detail={"http_status": 404})
+                    return ListResult(outcome=SyncOutcome.CONTENT_FETCH_FAILED, next_cursor=prev_cursor, errors=[{"plugin_id": "x", "error": err_msg}])
                 if resp.status_code >= 400:
                     return ListResult(outcome=SyncOutcome.CONTENT_FETCH_FAILED, next_cursor=prev_cursor, errors=[{"plugin_id": "x", "error": f"HTTP {resp.status_code}"}])
-                payload = resp.json()
+                payload = _safe_json_dict(resp)
+                if payload is None:
+                    return ListResult(outcome=SyncOutcome.CONTENT_FETCH_FAILED, next_cursor=prev_cursor, errors=[{"plugin_id": "x", "error": "X bookmarks endpoint returned non-JSON"}])
         except Exception as exc:
             self.logger.log("WARN", "ingest.bookmarks.x", f"X bookmark request error: {type(exc).__name__}", plugin_id="x")
             return ListResult(outcome=SyncOutcome.CONTENT_FETCH_FAILED, next_cursor=prev_cursor, errors=[{"plugin_id": "x", "error": str(exc)[:200]}])
@@ -539,10 +601,23 @@ class WeiboBookmarkPlugin(BookmarkSourcePlugin):
                     return ListResult(outcome=SyncOutcome.AUTH_EXPIRED, next_cursor=prev_cursor, errors=[{"plugin_id": "weibo", "error": f"HTTP {resp.status_code}"}])
                 if resp.status_code in {429, 503}:
                     return ListResult(outcome=SyncOutcome.RATE_LIMITED, next_cursor=prev_cursor, errors=[{"plugin_id": "weibo", "error": f"HTTP {resp.status_code}"}])
-                data = resp.json()
+                if resp.status_code != 200:
+                    return ListResult(outcome=SyncOutcome.CONTENT_FETCH_FAILED, next_cursor=prev_cursor, errors=[{"plugin_id": "weibo", "error": f"Weibo favorites HTTP {resp.status_code}"}])
+                data = _safe_json_dict(resp)
+                if data is None:
+                    return ListResult(outcome=SyncOutcome.CONTENT_FETCH_FAILED, next_cursor=prev_cursor, errors=[{"plugin_id": "weibo", "error": "Weibo favorites returned non-JSON"}])
                 if data.get("ok") != 1:
                     return ListResult(outcome=SyncOutcome.AUTH_EXPIRED, next_cursor=prev_cursor, errors=[{"plugin_id": "weibo", "error": "Weibo session expired or login redirect"}])
-                for entry in data.get("data") or []:
+                raw_data = data.get("data")
+                if isinstance(raw_data, dict):
+                    entries = raw_data.get("status") or raw_data.get("list") or raw_data.get("statuses") or []
+                elif isinstance(raw_data, list):
+                    entries = raw_data
+                else:
+                    entries = []
+                for entry in entries:
+                    if not isinstance(entry, dict):
+                        continue
                     idstr = str(entry.get("idstr") or entry.get("id") or "")
                     mblogid = str(entry.get("mblogid") or idstr)
                     if not idstr:
@@ -575,7 +650,13 @@ class WeiboBookmarkPlugin(BookmarkSourcePlugin):
                         )
                     )
         except Exception as exc:
-            self.logger.log("WARN", "ingest.bookmarks.weibo", f"Weibo list failed: {type(exc).__name__}", plugin_id="weibo")
+            self.logger.log(
+                "WARN",
+                "ingest.bookmarks.weibo",
+                f"Weibo list failed: {type(exc).__name__}",
+                plugin_id="weibo",
+                detail={"error": str(exc)[:200]},
+            )
             return ListResult(outcome=SyncOutcome.CONTENT_FETCH_FAILED, next_cursor=prev_cursor, errors=[{"plugin_id": "weibo", "error": str(exc)[:200]}])
 
         if not items:
