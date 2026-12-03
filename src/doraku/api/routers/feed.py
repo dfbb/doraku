@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any
 
@@ -22,6 +24,30 @@ from doraku.storage.markdown import new_id
 router = APIRouter(prefix="/api/v1", tags=["feed"], dependencies=[Depends(require_auth)])
 
 _RSS_OPEN_BG_TASKS: set[asyncio.Task[Any]] = set()
+_RSS_OPEN_LOCKS: dict[tuple[int, str], tuple[asyncio.Lock, int]] = {}
+
+
+@asynccontextmanager
+async def _entry_open_lock(c: DorakuContainer, entry_id: str) -> AsyncIterator[None]:
+    key = (id(c.db), entry_id)
+    existing = _RSS_OPEN_LOCKS.get(key)
+    if existing is None:
+        lock = asyncio.Lock()
+        waiters = 0
+    else:
+        lock, waiters = existing
+    _RSS_OPEN_LOCKS[key] = (lock, waiters + 1)
+    try:
+        async with lock:
+            yield
+    finally:
+        cur = _RSS_OPEN_LOCKS.get(key)
+        if cur is not None:
+            _, rem = cur
+            if rem <= 1:
+                _RSS_OPEN_LOCKS.pop(key, None)
+            else:
+                _RSS_OPEN_LOCKS[key] = (lock, rem - 1)
 
 
 class RatingPatch(BaseModel):
@@ -304,92 +330,96 @@ async def open_rss_entry(
     entry_id: str,
     c: DorakuContainer = Depends(get_container),
 ) -> dict[str, Any]:
-    with c.db.connect() as conn:
-        entry = conn.execute("SELECT * FROM rss_entries WHERE id = ?", (entry_id,)).fetchone()
-        if entry is None:
-            raise HTTPException(status_code=404, detail=f"RSS entry not found: {entry_id}")
-        existing_doc_id = str(entry["ingested_doc_id"] or "").strip()
-        if existing_doc_id:
-            doc_exists = conn.execute("SELECT 1 FROM documents WHERE id = ?", (existing_doc_id,)).fetchone() is not None
-            if doc_exists:
-                if entry["status"] != "ingested":
-                    now = datetime.now(timezone.utc).isoformat()
-                    conn.execute(
-                        "UPDATE rss_entries SET status = 'ingested', updated_at = ? WHERE id = ?",
-                        (now, entry_id),
-                    )
-                return await get_document_detail(existing_doc_id, c)
-
-    item = ItemRef(
-        source_id=str(entry["source_id"]),
-        external_id=str(entry["external_id"]),
-        title=str(entry["title"]),
-        url=str(entry["url"]),
-        author=str(entry["author"] or ""),
-        published_at=entry["published_at"],
-        summary=str(entry["summary"] or ""),
-        metadata={"feed_name": str(entry["source_name"] or "")},
-    )
-    fetched = await c.rss_plugin.fetch_item_content(item)
-    if (
-        fetched.outcome
-        in {
-            SyncOutcome.CONTENT_FETCH_FAILED,
-            SyncOutcome.AUTH_EXPIRED,
-            SyncOutcome.UNAVAILABLE,
-            SyncOutcome.RATE_LIMITED,
-        }
-        and not (fetched.body or "").strip()
-    ):
-        raise HTTPException(status_code=502, detail=fetched.error or f"Failed to fetch RSS entry: {fetched.outcome.value}")
-
-    raw_body = format_markdown(fetched.body or item.summary or item.title) + "\n"
-    canonical = unwrap_redirect_url(fetched.canonical_url or item.url)
-    norm_url = canonicalize_url(canonical)
-    target_doc_id = new_id("doc_")
-    if norm_url:
+    async with _entry_open_lock(c, entry_id):
         with c.db.connect() as conn:
-            existing_row = conn.execute(
-                "SELECT id FROM documents WHERE canonical_url = ? LIMIT 1",
-                (norm_url,),
-            ).fetchone()
-            if existing_row is not None:
-                target_doc_id = str(existing_row["id"])
+            entry = conn.execute("SELECT * FROM rss_entries WHERE id = ?", (entry_id,)).fetchone()
+            if entry is None:
+                raise HTTPException(status_code=404, detail=f"RSS entry not found: {entry_id}")
+            existing_doc_id = str(entry["ingested_doc_id"] or "").strip()
+            if existing_doc_id:
+                doc_exists = conn.execute("SELECT 1 FROM documents WHERE id = ?", (existing_doc_id,)).fetchone() is not None
+                if doc_exists:
+                    if entry["status"] != "ingested":
+                        now = datetime.now(timezone.utc).isoformat()
+                        conn.execute(
+                            "UPDATE rss_entries SET status = 'ingested', updated_at = ? WHERE id = ?",
+                            (now, entry_id),
+                        )
+                    return await get_document_detail(existing_doc_id, c)
 
-    attachments: list[str] = []
-    if "![" in raw_body:
-        async with httpx.AsyncClient(
-            headers={"User-Agent": "Doraku/0.1 (+rss)"},
-            timeout=15.0,
-            follow_redirects=True,
-        ) as img_client:
-            raw_body, attachments = await localize_markdown_images(
-                raw_body,
-                vault_dir=c.coord.vault_dir,
-                doc_id=target_doc_id,
-                client=img_client,
-            )
-        raw_body = raw_body.rstrip("\n") + "\n"
-
-    ingest_res = ingest_document(
-        c.coord,
-        title=fetched.title or item.title,
-        body=raw_body,
-        source_type="rss",
-        channel="rss",
-        origin_ref=str(entry["url"] or entry["external_id"]),
-        author=fetched.author or item.author,
-        published_at=fetched.published_at or item.published_at,
-        canonical_url=canonical,
-        attachments=attachments,
-        doc_id_override=target_doc_id,
-    )
-    now = datetime.now(timezone.utc).isoformat()
-    with c.db.connect() as conn:
-        conn.execute(
-            "UPDATE rss_entries SET ingested_doc_id = ?, status = 'ingested', updated_at = ? WHERE id = ?",
-            (ingest_res.doc_id, now, entry_id),
+        item = ItemRef(
+            source_id=str(entry["source_id"]),
+            external_id=str(entry["external_id"]),
+            title=str(entry["title"]),
+            url=str(entry["url"]),
+            author=str(entry["author"] or ""),
+            published_at=entry["published_at"],
+            summary=str(entry["summary"] or ""),
+            metadata={"feed_name": str(entry["source_name"] or "")},
         )
+        fetched = await c.rss_plugin.fetch_item_content(item)
+        if (
+            fetched.outcome
+            in {
+                SyncOutcome.CONTENT_FETCH_FAILED,
+                SyncOutcome.AUTH_EXPIRED,
+                SyncOutcome.UNAVAILABLE,
+                SyncOutcome.RATE_LIMITED,
+            }
+            and not (fetched.body or "").strip()
+        ):
+            raise HTTPException(
+                status_code=502,
+                detail=fetched.error or f"Failed to fetch RSS entry: {fetched.outcome.value}",
+            )
 
-    _schedule_rss_post_ingest(c, ingest_res.doc_id)
-    return await get_document_detail(ingest_res.doc_id, c)
+        raw_body = format_markdown(fetched.body or item.summary or item.title) + "\n"
+        canonical = unwrap_redirect_url(fetched.canonical_url or item.url)
+        norm_url = canonicalize_url(canonical)
+        target_doc_id = new_id("doc_")
+        if norm_url:
+            with c.db.connect() as conn:
+                existing_row = conn.execute(
+                    "SELECT id FROM documents WHERE canonical_url = ? LIMIT 1",
+                    (norm_url,),
+                ).fetchone()
+                if existing_row is not None:
+                    target_doc_id = str(existing_row["id"])
+
+        attachments: list[str] = []
+        if "![" in raw_body:
+            async with httpx.AsyncClient(
+                headers={"User-Agent": "Doraku/0.1 (+rss)"},
+                timeout=15.0,
+                follow_redirects=True,
+            ) as img_client:
+                raw_body, attachments = await localize_markdown_images(
+                    raw_body,
+                    vault_dir=c.coord.vault_dir,
+                    doc_id=target_doc_id,
+                    client=img_client,
+                )
+            raw_body = raw_body.rstrip("\n") + "\n"
+
+        ingest_res = ingest_document(
+            c.coord,
+            title=fetched.title or item.title,
+            body=raw_body,
+            source_type="rss",
+            channel="rss",
+            origin_ref=str(entry["url"] or entry["external_id"]),
+            author=fetched.author or item.author,
+            published_at=fetched.published_at or item.published_at,
+            canonical_url=canonical,
+            attachments=attachments,
+            doc_id_override=target_doc_id,
+        )
+        now = datetime.now(timezone.utc).isoformat()
+        with c.db.connect() as conn:
+            conn.execute(
+                "UPDATE rss_entries SET ingested_doc_id = ?, status = 'ingested', updated_at = ? WHERE id = ?",
+                (ingest_res.doc_id, now, entry_id),
+            )
+
+        _schedule_rss_post_ingest(c, ingest_res.doc_id)
+        return await get_document_detail(ingest_res.doc_id, c)

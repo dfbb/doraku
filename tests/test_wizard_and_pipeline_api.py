@@ -553,3 +553,110 @@ async def test_pipeline_start_resume_retry_and_health_running_jobs(tmp_path: Pat
             assert res.json()["run_id"] == run_id
             resumed_status = await app.state.container.pipeline.wait_for_run(run_id)
             assert resumed_status["status"] == "completed"
+
+
+@pytest.mark.asyncio
+async def test_rss_open_concurrent_double_click_single_flight(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from doraku.api.routers import feed as feed_router
+
+    app, _cfg = _build_app(tmp_path)
+    async with app.router.lifespan_context(app):
+        headers = _auth_headers(tmp_path)
+        upsert_rss_entries(
+            app.state.container.db,
+            [
+                ItemRef(
+                    source_id="src_1",
+                    external_id="dup-1",
+                    title="Concurrent Click Article",
+                    url="https://example.com/posts/concurrent",
+                    author="Alice",
+                    published_at="2026-12-02T10:00:00Z",
+                    summary="Summary",
+                    metadata={"feed_name": "Tech Feed"},
+                ),
+            ],
+        )
+        with app.state.container.db.connect() as conn:
+            entry_id = str(conn.execute("SELECT id FROM rss_entries LIMIT 1").fetchone()["id"])
+
+        fetch_calls = 0
+
+        async def _slow_fetch(item: ItemRef) -> FetchedContent:
+            nonlocal fetch_calls
+            fetch_calls += 1
+            await asyncio.sleep(0.05)
+            return FetchedContent(
+                outcome=SyncOutcome.SUCCESS,
+                title=item.title,
+                body="# Concurrent Article\n\nSingle-flight body paragraph.",
+                canonical_url=item.url,
+                author=item.author,
+                published_at=item.published_at,
+            )
+
+        monkeypatch.setattr(app.state.container.rss_plugin, "fetch_item_content", _slow_fetch)
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            r1, r2 = await asyncio.gather(
+                client.post(f"/api/v1/rss/entries/{entry_id}/open", headers=headers),
+                client.post(f"/api/v1/rss/entries/{entry_id}/open", headers=headers),
+            )
+            assert r1.status_code == 200
+            assert r2.status_code == 200
+            d1, d2 = r1.json(), r2.json()
+            assert d1["id"] == d2["id"]
+            assert fetch_calls == 1
+            await asyncio.sleep(0.05)
+
+        with app.state.container.db.connect() as conn:
+            docs = conn.execute("SELECT id, current_version FROM documents").fetchall()
+            assert len(docs) == 1
+            assert int(docs[0]["current_version"]) == 1
+        assert feed_router._RSS_OPEN_LOCKS == {}
+
+
+@pytest.mark.asyncio
+async def test_personal_dir_upload_failure_cleans_staging_and_preserves_owner_names(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    app, cfg = _build_app(tmp_path)
+    async with app.router.lifespan_context(app):
+        headers = _auth_headers(tmp_path)
+        assert app.state.container.cfg.owner_names == ["方汉"]
+        staging_root = cfg.runtime_dir / "staging"
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            # Case 1: Only unsupported .exe files uploaded -> HTTP 400, staging cleaned, owner_names untouched
+            r_exe = await client.post(
+                "/api/v1/onboarding/personal-dir/upload",
+                files=[("files", ("installer.exe", b"MZ...", "application/octet-stream"))],
+                data={"relative_paths": ["bin/installer.exe"], "owner_names": "新用户名"},
+                headers=headers,
+            )
+            assert r_exe.status_code == 400
+            assert not staging_root.exists() or list(staging_root.iterdir()) == []
+            assert app.state.container.cfg.owner_names == ["方汉"]
+
+            # Case 2: Valid file uploaded, but start_personal_import raises ValueError -> HTTP 400, staging cleaned, owner_names untouched
+            def _boom(*args: Any, **kwargs: Any) -> str:
+                raise ValueError("simulated pipeline start failure")
+
+            monkeypatch.setattr(app.state.container.pipeline, "start_personal_import", _boom)
+            r_fail = await client.post(
+                "/api/v1/onboarding/personal-dir/upload",
+                files=[("files", ("note.md", b"# Note\n\nContent.", "text/markdown"))],
+                data={"relative_paths": ["think/note.md"], "owner_names": "新用户名"},
+                headers=headers,
+            )
+            assert r_fail.status_code == 400
+            assert not staging_root.exists() or list(staging_root.iterdir()) == []
+            assert app.state.container.cfg.owner_names == ["方汉"]
+            if (cfg.runtime_dir / "config.yaml").exists():
+                reloaded = load_config(cfg.runtime_dir)
+                assert reloaded.owner_names == ["方汉"]

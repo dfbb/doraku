@@ -237,7 +237,7 @@ async def upload_personal_dir_endpoint(
 
     validated_paths = [_validate_upload_relative_path(raw_rel) for raw_rel in relative_paths]
     parsed_owners = _parse_owner_names(owner_names)
-    resolved_owners = parsed_owners or list(c.cfg.owner_names)
+    effective_owner_names = parsed_owners or list(c.cfg.owner_names)
 
     staging_dir = c.cfg.runtime_dir / "staging" / new_id("personal_upload_")
     staging_dir.mkdir(parents=True, exist_ok=True)
@@ -256,17 +256,25 @@ async def upload_personal_dir_endpoint(
         shutil.rmtree(staging_dir, ignore_errors=True)
         raise HTTPException(status_code=400, detail=f"Failed to stage uploaded files: {exc}") from exc
 
+    try:
+        scanned = scan_personal_directory(staging_dir)
+        if not scanned:
+            raise ValueError("No supported personal documents found in uploaded files")
+        run_id = c.pipeline.start_personal_import(staging_dir, owner_names=effective_owner_names)
+    except (FileNotFoundError, NotADirectoryError, PermissionError, ValueError, OSError) as exc:
+        shutil.rmtree(staging_dir, ignore_errors=True)
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     if parsed_owners:
         c.cfg.owner_names = parsed_owners
         save_config(c.cfg)
 
-    run_id = c.pipeline.start_personal_import(staging_dir, owner_names=resolved_owners)
     return {
         "run_id": run_id,
         "status": "running",
         "staged_files": len(files),
         "staging_dir": str(staging_dir),
-        "owner_names": resolved_owners,
+        "owner_names": effective_owner_names,
     }
 
 
