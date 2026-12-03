@@ -20,6 +20,7 @@
 
 ### 1.2 核心目标
 
+- **RSS 仅全量抓标题、点击才入库（核心约束）**：所有 RSS 订阅同步（含 Wizard 首次抓取、每日定时 `daily_rss` 与手动同步）一律**全量抓取各启用 Feed XML 中的全部文章标题与元数据**，仅写入轻量索引表 `rss_entries`，**绝不自动抓取正文、不写 `vault/raw/rss/`、不入库 `documents`、不触发自动编译**；仅当用户在「今日阅读」中**点击某篇 RSS 标题**时，才按需抓取正文、本地化图片、格式化排版并入库 `documents` 与 Vault，随后异步触发该单篇的评分与 Wiki 增量编译。
 - **启动器 `--reinit` 参数**：支持 `doraku serve --reinit`（及 `doraku-ctl.sh serve --reinit`、`doraku service start --reinit`），清空所有历史抓取与编译产物并重置首次引导状态，**严格保留**配置文件（`config.yaml` / `owner_names` / 模型配置 / `personal_docs_dir`）与 Cookie 凭据（`runtime/state/cookies/`）。
 - **首次启动三步 Wizard + 同源重构「导入与引导」页**：
   - 第 1 步：指定宿主机本地个人文档目录（支持预览与递归自动导入，并维护本人姓名/别名）→ 后台立即用 LLM 归纳 **方法论** 与 **世界观** 草案。
@@ -86,7 +87,7 @@
 | **严格保留** | SQLite：`plugins_state`、`viewpoints`、`viewpoint_versions`、`works`、`work_citations`、`chat_sessions`、`chat_messages`、`schedules` | 保留业务资产（仅重置 `schedules.last_run_at=NULL, next_run_at=NULL`） |
 | **清空重建** | `vault/raw/web/`, `raw/rss/`, `raw/books/`, `raw/uploads/`, `raw/personal/`, `raw/assets/` | 清空目录内容并保留空目录 |
 | **清空重建** | `vault/wiki/me/methodology.md`, `worldview.md`, `focus.md`, `vault/wiki/me/predictions/`, `vault/wiki/topics/`, `vault/wiki/proposals/`, `vault/wiki/index.md`, `vault/wiki/log.md` | 删除旧草案与外部编译产物，保留 `wiki/me/viewpoints/` |
-| **清空重建** | SQLite：`documents`, `document_versions`, `doc_blocks`, `discoveries`, `ratings`, `daily_recommendations`, `user_feedback`, `evidence_clusters`, `page_links`, `proposals`, `predictions`, `extraction_snapshots`, `source_cursors`, `jobs`, `job_items`, `job_phases`, `pipeline_runs`, `pipeline_checkpoints`, `search_fts`；以及 `wiki_pages` / `file_sync_stamps` 中非 `skills/%` 且非 `wiki/me/viewpoints/%` 的记录 | 精确清空抓取/编译记录，同时保留 `skills/` 与 `viewpoints/` 索引一致性并重建 `search_fts` / `wiki/index.md` |
+| **清空重建** | SQLite：`documents`, `document_versions`, `doc_blocks`, `discoveries`, `rss_entries`, `ratings`, `daily_recommendations`, `user_feedback`, `evidence_clusters`, `page_links`, `proposals`, `predictions`, `extraction_snapshots`, `source_cursors`, `jobs`, `job_items`, `job_phases`, `pipeline_runs`, `pipeline_checkpoints`, `search_fts`；以及 `wiki_pages` / `file_sync_stamps` 中非 `skills/%` 且非 `wiki/me/viewpoints/%` 的记录 | 精确清空抓取/编译记录与 RSS 标题索引，同时保留 `skills/` 与 `viewpoints/` 索引一致性并重建 `search_fts` / `wiki/index.md` |
 | **重置状态** | `sources` 表 | 删除 `plugin_id = 'rss'` 的订阅行；保留社媒插件行并重置 `health_status='unknown'`, `last_error=''`, `last_synced_at=NULL` |
 | **重置引导** | `app_state` 表 | 设置 `wizard_completed = '0'`、`wizard_step = '1'` |
 
@@ -174,6 +175,24 @@
 #### 新增 SQLite 表（`src/doraku/storage/db.py`）
 
 ```sql
+CREATE TABLE IF NOT EXISTS rss_entries (
+    id TEXT PRIMARY KEY,
+    source_id TEXT NOT NULL,
+    source_name TEXT NOT NULL DEFAULT '',
+    external_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    url TEXT NOT NULL,
+    canonical_url TEXT NOT NULL UNIQUE,
+    author TEXT NOT NULL DEFAULT '',
+    published_at TEXT,
+    summary TEXT NOT NULL DEFAULT '',
+    ingested_doc_id TEXT,                     -- NULL 表示仅索引标题未入库；用户点击后写入 doc_id
+    status TEXT NOT NULL DEFAULT 'listed',    -- 'listed' | 'ingested' | 'dismissed'
+    discovered_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_rss_entries_published ON rss_entries(status, published_at DESC, discovered_at DESC);
+
 CREATE TABLE IF NOT EXISTS app_state (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL,
@@ -227,12 +246,16 @@ CREATE INDEX IF NOT EXISTS idx_pipeline_cp_run_lane ON pipeline_checkpoints(run_
 [Step 3 触发 / 恢复 -> 衔接同一 onboarding Run，或新建 sync_and_compile Run]
   ├── 泳道 1：Crawl 抓取泳道 (严格串行 concurrency=1，持有全局 crawl_lock)
   │     按顺序遍历所选渠道 (rss -> zhihu -> weibo -> x -> youtube -> hackernews)
-  │       1) list_new_items (若 crawl_list:<source> 已 done 则直接从 checkpoint 恢复待抓清单；
-  │          RSS 超过上限时先用方法论/世界观或近期排序粗筛至 rss_max_fetch=30 条，
-  │          单社媒默认上限 bookmark_max_per_source=50 条，均支持参数覆盖；
+  │       0) RSS 渠道（仅全量抓标题，绝不入库 documents）：
+  │          逐源串行拉取所有启用 RSS Feed XML（不截断条数、不限 7 天窗口），
+  │          将全部标题/链接/发布时间写入 `rss_entries` 表，不抓取正文、不写 Vault、不推入 compile_queue；
+  │          每个 RSS 源完成后落 checkpoint(crawl_item, source_id='rss', item_key='rss_feed:<src_id>')。
+  │       1) 社媒渠道（zhihu / weibo / x / youtube / hackernews）：
+  │          list_new_items (若 crawl_list:<source> 已 done 则直接从 checkpoint 恢复待抓清单；
+  │          单社媒默认上限 bookmark_max_per_source=50 条，支持参数覆盖；
   │          待提交 next_cursor 暂存在 crawl_list:<source>.detail_json 中)
-  │       2) 逐条串行 fetch_item_content + localize_markdown_images + ingest_document
-  │       3) 每完成 1 条：写 checkpoint(crawl_item=done, doc_id) + 立即放入 compile_queue
+  │       2) 社媒逐条串行 fetch_item_content + localize_markdown_images + ingest_document
+  │       3) 每完成 1 条社媒：写 checkpoint(crawl_item=done, doc_id) + 立即放入 compile_queue
   │       4) 当某渠道全部 crawl_item 均为 done 且未截断时，正式提交 source_cursors
   │       5) 全部渠道抓完：await stage_a_done_event -> 触发阶段 B LLM 归纳 focus.md (checkpoint: draft_focus)
   │
@@ -311,6 +334,8 @@ CREATE INDEX IF NOT EXISTS idx_pipeline_cp_run_lane ON pipeline_checkpoints(run_
 | `POST /api/v1/onboarding/personal-dir/import` | 宿主机目录路径递归导入 + 触发阶段 A 方法论/世界观归纳 |
 | `POST /api/v1/onboarding/personal-dir/upload` | 浏览器文件夹（`webkitdirectory`）递归上传 + 触发阶段 A 方法论/世界观归纳 |
 | `GET /api/v1/onboarding/rss-sources` | 获取当前已导入的 RSS 订阅源清单 |
+| `GET /api/v1/rss/entries` | 分页/按源/按关键字查询全量 RSS 候选标题流（不入库） |
+| `POST /api/v1/rss/entries/{entry_id}/open` | 点击某篇 RSS 标题时按需抓取全文、本地化图片并正式入库 `documents` + 异步编译，直接返回文档详情 |
 | `POST /api/v1/credentials/agent-reach/{platform}/login` | 通过 Agent-Reach 打开对应社媒登录页（无桌面时诚实返回提示） |
 | `POST /api/v1/credentials/agent-reach/{platform}/sync` | 通过 Agent-Reach CDP 读取该平台 Cookie 并写入 `CookieStore` |
 | `GET /api/v1/pipeline/status` | 获取最新/指定 Run 的双泳道进度、渠道拆解与检查点明细 |

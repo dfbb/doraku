@@ -15,6 +15,7 @@
 - Linux-only backend daemon & `3rd/runtime/` (macOS accesses WebGUI via Docker/HTTP `127.0.0.1:7788`).
 - `3rd/`, `test/`, and `dist/` remain strictly `.gitignore`d; `Agent-Reach` runs strictly from `3rd/refs/Agent-Reach` with isolated `HOME=3rd/runtime/agent-reach-home`.
 - `--reinit` MUST strictly preserve `runtime/config.yaml`, `runtime/state/cookies/`, `vault/skills/`, `vault/works/`, `vault/wiki/me/viewpoints/`, and their SQLite records (`plugins_state`, `viewpoints`, `viewpoint_versions`, `works`, `work_citations`, `chat_sessions`, `chat_messages`, `schedules`).
+- **RSS 严禁自动入库**：所有 RSS 同步（Wizard 流水线、`daily_rss`、`sync_source("rss")`、`onboarding_cold_start`）只全量抓取启用订阅源 XML 中的全部文章标题与元数据写入 `rss_entries` 表，不抓取正文、不写入 `documents` / `vault/raw/rss/`、不进入自动编译；仅当用户在「今日阅读」点击某篇 RSS 标题调用 `POST /api/v1/rss/entries/{entry_id}/open` 时，才按需抓取正文、本地化图片、排版入库并异步编译该单篇。
 - `personal_docs_dir` is strictly a read-only recursive import source directory — NEVER modified and NEVER assigned as `vault_dir` or Wiki storage directory.
 - All interviews are Markdown/text (no `.srt`/`.vtt` speaker-splitting); `wiki/me/methodology.md` and `wiki/me/worldview.md` are strictly synthesized from `is_self=1` self-authored blocks and NEVER include interviewer/third-party statements.
 - Zero Cookie values or API keys may appear in logs, SQLite checkpoints, or HTTP responses; never bypass CAPTCHA/login gates.
@@ -27,6 +28,7 @@
 3. **Browser closed before clicking「同步 Cookie」**: When `agent_reach.runtime.cdp.call("Storage.getCookies")` returns `None` after the user closes the Agent-Reach browser window, `/sync` must seamlessly fall back to `0600` `session.json` and filter strictly by platform domains without leaking secrets.
 4. **Stage A / Stage B race condition & mid-pipeline restart recovery**: If Crawl finishes faster than Stage A (`draft_me_core`), Stage B (`draft_focus`) must await Stage A before synthesizing `focus.md`; if the daemon crashes mid-run, restart must automatically resume unfinished runs without re-crawling `done` items or re-invoking LLM on already-extracted docs.
 5. **Re-clicking Step 3 or existing non-empty DB upgrade**: On an existing non-empty database upgrading to this version without `--reinit`, `wizard_completed` must auto-initialize to `'1'` so existing users are not forced back into the first-run Wizard; clicking `/pipeline/start` twice while running must be idempotent instead of spawning duplicate crawls.
+6. **RSS headline-only invariant & click-to-ingest idempotency**: Polling 100+ RSS feeds must index ALL headlines into `rss_entries` with `documents` remaining 0; clicking the same RSS headline twice must fetch and ingest only once, returning the existing `doc_id` on the second click without duplicating files or DB rows.
 
 ---
 
@@ -104,9 +106,9 @@ Expected: FAIL (`ModuleNotFoundError: No module named 'doraku.daemon.reinit'`)
 
 - [ ] **Step 3: Implement schema tables/helpers, `personal_docs_dir`, `reinit_workspace`, and CLI flags**
 
-  - In `src/doraku/storage/db.py`: append `app_state`, `pipeline_runs`, `pipeline_checkpoints` + index `idx_pipeline_cp_run_lane` to `SCHEMA_SQL`; add `get_app_state`, `set_app_state`, and `is_wizard_completed(vault_dir)` (if `wizard_completed` key absent, returns `True` and persists `'1'` when `documents` count > 0 or `(vault_dir / "wiki/me/methodology.md").exists()`, else returns `False`).
+  - In `src/doraku/storage/db.py`: append `rss_entries`, `app_state`, `pipeline_runs`, `pipeline_checkpoints` + indexes to `SCHEMA_SQL`; add `get_app_state`, `set_app_state`, and `is_wizard_completed(vault_dir)` (if `wizard_completed` key absent, returns `True` and persists `'1'` when `documents` count > 0 or `(vault_dir / "wiki/me/methodology.md").exists()`, else returns `False`).
   - In `src/doraku/config.py`: add `personal_docs_dir: str = ""` to `DorakuConfig`.
-  - Create `src/doraku/daemon/reinit.py` with `reinit_workspace(cfg: DorakuConfig, *, acquire_lock: bool = True) -> dict[str, Any]` implementing the exact Table 3.1 preservation/clear contract (preserving `skills/%` and `wiki/me/viewpoints/%` in `wiki_pages` / `file_sync_stamps`, re-indexing preserved `skills/` and `viewpoints/` into `search_fts`, clearing `raw/*` subdirectories while recreating empty dirs, resetting `schedules.last_run_at`/`next_run_at`, setting `wizard_completed='0'` and `wizard_step='1'`).
+  - Create `src/doraku/daemon/reinit.py` with `reinit_workspace(cfg: DorakuConfig, *, acquire_lock: bool = True) -> dict[str, Any]` implementing the exact Table 3.1 preservation/clear contract (including clearing `rss_entries`, preserving `skills/%` and `wiki/me/viewpoints/%` in `wiki_pages` / `file_sync_stamps`, re-indexing preserved `skills/` and `viewpoints/` into `search_fts`, clearing `raw/*` subdirectories while recreating empty dirs, resetting `schedules.last_run_at`/`next_run_at`, setting `wizard_completed='0'` and `wizard_step='1'`).
   - In `src/doraku/daemon/cli.py`: add `--reinit` to `serve` and `service` parsers (only allowed with `action == "start"` on `service`); call `reinit_workspace(cfg)` before launching `uvicorn.run` or `start_service` (never writing `--reinit` into systemd `ExecStart`).
 
 - [ ] **Step 4: Run tests to verify pass**
@@ -263,6 +265,7 @@ git commit -m "feat(auth): add Agent-Reach browser login and CDP/session.json co
 
 **Files:**
 - Modify: `src/doraku/ingest/personal.py`
+- Modify: `src/doraku/ingest/plugins/rss.py`
 - Create: `src/doraku/daemon/pipeline.py`
 - Modify: `src/doraku/api/deps.py`
 - Modify: `src/doraku/api/app.py`
@@ -272,9 +275,11 @@ git commit -m "feat(auth): add Agent-Reach browser login and CDP/session.json co
 - Consumes: `Database`, `StorageCoordinator`, `StructuredLogger`, `JobEventBus`, `PluginRegistry`, `RssSourcePlugin`, `BookmarkSourcePlugin` list, `LLMRouter`, `synthesize_personal_core_drafts`, `synthesize_current_focus_draft`, `rate_document`, `extract_single_document`, `compile_single_topic`, `build_daily_recommendations`, `generate_proposals_for_documents`, `localize_markdown_images`
 - Produces:
   - `scan_personal_directory(root_dir: Path, *, max_file_bytes: int = 50 * 1024 * 1024) -> list[dict[str, Any]]` (read-only recursive scan of `.md`/`.markdown`/`.txt`/`.pdf`/`.epub`, rejecting symlinks escaping `root_dir`, skipping hidden dirs / `node_modules` / `__pycache__`)
+  - `RssSourcePlugin.list_new_items(cursor, *, source_ids=None, all_entries=False)` (`all_entries=True` skips `max_per_feed` and `lookback_days` to capture ALL feed headlines)
+  - `upsert_rss_entries(db: Database, items: list[ItemRef]) -> dict[str, int]` (writes headlines into `rss_entries` ONLY — zero `documents` writes!)
   - `PipelineOrchestrator`:
     - `start_personal_import(source_dir: Path, *, owner_names: list[str], run_id: str | None = None) -> str`
-    - `start_media_pipeline(*, sources: list[str], rss_max_fetch: int = 30, bookmark_max_per_source: int = 50, run_id: str | None = None) -> str`
+    - `start_media_pipeline(*, sources: list[str], bookmark_max_per_source: int = 50, run_id: str | None = None) -> str`
     - `get_status(run_id: str | None = None) -> dict[str, Any]`
     - `recover_interrupted_runs() -> int`
     - `async resume_unfinished_runs() -> list[str]`
@@ -304,6 +309,11 @@ async def test_pipeline_auto_resume_after_crash_skips_completed_checkpoints(tmp_
     # Construct fresh PipelineOrchestrator on same DB, call recover_interrupted_runs() + resume_unfinished_runs().
     # Assert item 1 was NEVER re-fetched or re-extracted, items 2 & 3 finish, run reaches 'completed', auto_resumed=True in status.
 
+async def test_rss_crawl_indexes_all_headlines_without_ingesting_into_documents(tmp_path: Path):
+    # Seed 2 RSS feeds with 25 entries total (including entries > 7 days old and > 10 per feed).
+    # Run PipelineOrchestrator with sources=['rss'] AND test handle_daily_rss.
+    # Assert rss_entries count == 25, documents count == 0, vault/raw/rss has 0 files, fetch_item_content never called.
+
 async def test_crawl_lock_prevents_concurrent_job_runner_and_pipeline_crawl(tmp_path: Path):
     # Run JobRunner sync_source concurrently with PipelineOrchestrator crawl -> shared crawl_lock ensures max_concurrent_crawls == 1.
 ```
@@ -318,7 +328,10 @@ Expected: FAIL (`ModuleNotFoundError: No module named 'doraku.daemon.pipeline'`)
   - In `src/doraku/ingest/personal.py`: add `scan_personal_directory(root_dir: Path, *, max_file_bytes: int = 50 * 1024 * 1024) -> list[dict[str, Any]]` (pure read-only scan, `.md`/`.markdown`/`.txt`/`.pdf`/`.epub`, resolves symlinks with `is_relative_to(root_resolved)` check, returns `{abs_path, rel_path, source_type, size_bytes}`).
   - Create `src/doraku/daemon/pipeline.py` implementing `PipelineOrchestrator`:
     - Checkpoints persisted atomically in `pipeline_checkpoints` (`import_personal`, `draft_me_core`, `crawl_list`, `crawl_item`, `draft_focus`, `rate`, `extract`, `compile_topic`, `digest`).
-    - Serial Crawl Lane acquires `self.crawl_lock`, lists each selected source once (saving `item_ref` + pending `next_cursor` in checkpoint; RSS pre-screens with `screen_rss_items` seeded from `methodology.md`/`worldview.md` if > `rss_max_fetch`, default 30; bookmark sources cap at `bookmark_max_per_source`, default 50), fetches items sequentially with image localization (`localize_markdown_images`), commits `source_cursors` only when all source items are `done` and not truncated, and feeds each `doc_id` immediately into `compile_queue`.
+    - Serial Crawl Lane acquires `self.crawl_lock`:
+      - For `rss`: polls each enabled feed XML sequentially (`all_entries=True`, zero truncation & zero lookback cutoff) and upserts all headlines into `rss_entries` via `upsert_rss_entries` (checkpoint `crawl_item` per RSS feed `rss_feed:<src_id>`; NEVER fetches article bodies, NEVER writes `documents`, NEVER enqueues into `compile_queue`!).
+      - For social platforms (`zhihu`, `weibo`, `x`, `youtube`, `hackernews`): lists each selected source once (saving `item_ref` + pending `next_cursor` in checkpoint; caps at `bookmark_max_per_source`, default 50), fetches items sequentially with image localization (`localize_markdown_images`), commits `source_cursors` only when all source items are `done` and not truncated, and feeds each `doc_id` immediately into `compile_queue`.
+    - Also update `handle_daily_rss`, `handle_onboarding_cold_start`, and `handle_sync_source("rss")` in `src/doraku/api/app.py` to index all RSS headlines into `rss_entries` ONLY (never auto-ingesting RSS bodies into `documents`).
     - Parallel Compute Lane uses `asyncio.Semaphore(self.max_concurrency)` (default 4) for personal dir import (`asyncio.to_thread`), `rate_document` + `extract_single_document` consuming `compile_queue` concurrently with Crawl, then parallel `compile_single_topic`, then `rebuild_index_md` + `build_daily_recommendations` + `generate_proposals_for_documents`.
     - `draft_focus` awaits `stage_a_done_event` + `crawl_done_event` before calling `synthesize_current_focus_draft`.
     - `recover_interrupted_runs()` resets `running` checkpoints -> `pending` and sets `auto_resumed=True`; `resume_unfinished_runs()` re-runs only non-`done` checkpoints.
@@ -343,13 +356,14 @@ git commit -m "feat(daemon): add dual-lane PipelineOrchestrator with checkpoints
 
 **Files:**
 - Modify: `src/doraku/api/routers/onboarding.py`
+- Modify: `src/doraku/api/routers/feed.py`
 - Create: `src/doraku/api/routers/pipeline.py`
 - Modify: `src/doraku/api/routers/system.py`
 - Modify: `src/doraku/api/app.py`
 - Test: `tests/test_wizard_and_pipeline_api.py`
 
 **Interfaces:**
-- Consumes: `DorakuContainer.pipeline`, `scan_personal_directory`, `Database.is_wizard_completed` / `set_app_state`, `AgentReachLoginService.check_browser_ready`
+- Consumes: `DorakuContainer.pipeline`, `scan_personal_directory`, `Database.is_wizard_completed` / `set_app_state`, `AgentReachLoginService.check_browser_ready`, `RssSourcePlugin.fetch_item_content`, `localize_markdown_images`
 - Produces HTTP endpoints:
   - `GET /api/v1/onboarding/wizard`
   - `POST /api/v1/onboarding/wizard/state` (`{wizard_step?: int, wizard_completed?: bool}`)
@@ -357,8 +371,10 @@ git commit -m "feat(daemon): add dual-lane PipelineOrchestrator with checkpoints
   - `POST /api/v1/onboarding/personal-dir/import` (`{path: str, owner_names?: list[str]}`)
   - `POST /api/v1/onboarding/personal-dir/upload` (multipart `files: list[UploadFile]`, `relative_paths: list[str]`, `owner_names: str`)
   - `GET /api/v1/onboarding/rss-sources`
+  - `GET /api/v1/rss/entries` (`?source_id=&q=&status=&limit=100&offset=0`)
+  - `POST /api/v1/rss/entries/{entry_id}/open` (on-demand fetch + localize images + ingest into `documents` + trigger async single-doc rate/compile + return document detail; idempotent on second click!)
   - `GET /api/v1/pipeline/status` (`?run_id=...`)
-  - `POST /api/v1/pipeline/start` (`{sources?: list[str], mark_wizard_completed?: bool, rss_max_fetch?: int, bookmark_max_per_source?: int}`)
+  - `POST /api/v1/pipeline/start` (`{sources?: list[str], mark_wizard_completed?: bool, bookmark_max_per_source?: int}`)
   - `POST /api/v1/pipeline/resume` (`{run_id?: str, retry_failed?: bool}`)
   - `POST /api/v1/pipeline/checkpoints/retry` (`{run_id: str, stage: str, item_key: str}`)
 
@@ -375,6 +391,11 @@ def test_personal_dir_browser_upload_preserves_subdirs_and_blocks_traversal(tmp_
     # POST /onboarding/personal-dir/upload with relative_paths=['caifang/202601-访谈.md', '../evil.md'] ->
     # traversal rejected with 400; valid multipart upload stages safely under runtime/staging and classifies caifang/ as personal_interview.
 
+def test_rss_entry_click_fetches_and_ingests_on_demand_idempotently(tmp_path: Path):
+    # Seed 1 row in rss_entries (ingested_doc_id=None); assert documents count == 0.
+    # First POST /api/v1/rss/entries/{id}/open -> fetches article HTML, formats Markdown, ingests into documents (source_type='rss'), sets rss_entries.status='ingested', returns full document detail with blocks.
+    # Second POST /api/v1/rss/entries/{id}/open -> does NOT refetch upstream, returns same doc_id & detail (documents count stays 1).
+
 def test_pipeline_start_resume_retry_and_health_running_jobs(tmp_path: Path):
     # POST /api/v1/pipeline/start with mark_wizard_completed=True -> flips wizard_completed=True, returns run_id.
     # Calling /pipeline/start again while active returns idempotent run_id.
@@ -389,6 +410,7 @@ Expected: FAIL (`404 Not Found` on `/api/v1/onboarding/wizard`)
 
 - [ ] **Step 3: Implement onboarding Wizard/dir endpoints, `pipeline.py` router, and `/health` running count**
 
+  - In `src/doraku/api/routers/feed.py`: add `GET /api/v1/rss/entries` (filterable by `source_id`, `q`, `status`, returning `{total, items}`) and `POST /api/v1/rss/entries/{entry_id}/open` (idempotently fetches full body via `c.rss_plugin.fetch_item_content`, localizes images & formats Markdown, ingests into `documents` with `source_type="rss"`, updates `rss_entries.ingested_doc_id`/`status='ingested'`, fires non-blocking background rating + incremental extraction, and returns full document detail payload matching `/api/v1/documents/{doc_id}`).
   - In `src/doraku/api/routers/onboarding.py`: implement `/wizard`, `/wizard/state`, `/personal-dir/preview`, `/personal-dir/import` (verifying `cfg.vault_dir` is NEVER mutated), `/personal-dir/upload` (strictly validating every relative path has no `..`, leading `/`, or `\x00`, staging into `cfg.runtime_dir / "staging" / f"personal_upload_{new_id()}"`, invoking `pipeline.start_personal_import`), and `/rss-sources`.
   - Create `src/doraku/api/routers/pipeline.py` exposing `/pipeline/status`, `/pipeline/start`, `/pipeline/resume`, `/pipeline/checkpoints/retry`, and mount in `src/doraku/api/app.py`.
   - In `src/doraku/api/routers/system.py`: include `COUNT(*) FROM pipeline_runs WHERE status = 'running'` in `/api/v1/health`'s `running_jobs` and expose `wizard_completed` boolean.
@@ -475,6 +497,7 @@ git commit -m "feat(web): add 3-step first-run wizard and redesign onboarding fl
 
 **Files:**
 - Create: `web/src/pages/ProgressPage.tsx`
+- Modify: `web/src/pages/TodayReadingPage.tsx`
 - Modify: `web/src/App.tsx`
 - Modify: `web/src/styles/tokens.css`
 - Modify: `web/src/__tests__/wizard-progress.test.ts`
@@ -512,6 +535,7 @@ Expected: FAIL (`computeBarSegments` not exported)
       - **抓取进度条（Crawl · 串行限速）**: wide horizontal stacked bar (`donePct` accent/ok fill + `failedPct` warn/danger fill on muted track) with `done / total (XX%)`, plus compact per-source mini horizontal bars (RSS / 知乎 / 微博 / X / YouTube / HN).
       - **编译进度条（Compile · 4 路并行）**: wide horizontal stacked bar with `done / total (XX%)`, plus compact sub-stage mini horizontal bars (文档评分 / 事实抽取 / 专题 Wiki 编译).
     - **Checkpoint Ledger**: filter chips (`全部` / `失败` / `进行中` / `已完成`) + lane filter (`全部` / `导入` / `抓取` / `编译` / `草案`), showing item title/key, source, stage, status, retry count, error message, and per-row「重试」button calling `/api/v1/pipeline/checkpoints/retry`.
+  - In `web/src/pages/TodayReadingPage.tsx`: add a clean sub-tab switcher (`已入库推荐` | `RSS 标题流 (N)`) powered by `GET /api/v1/rss/entries` (with source filter & keyword search); clicking any RSS headline calls `POST /api/v1/rss/entries/{id}/open` (showing loading indicator while fetching on-demand), marks it `已入库`, and immediately opens the formatted article in `MarkdownView`!
   - Wire `["progress", "运行进度"]` in `web/src/App.tsx` top nav and main router.
   - Add `.hbar-track`, `.hbar-fill-ok`, `.hbar-fill-err`, `.stage-strip`, `.wizard-stepper` styles to `web/src/styles/tokens.css`.
 
