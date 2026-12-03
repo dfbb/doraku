@@ -182,3 +182,9 @@ def test_feed_and_document_resolve_legacy_bookmark_source_to_channel_and_serve_a
 
         bad_trav = client.get(f"/api/v1/assets/../../wiki/index.md?token={c.session_token}")
         assert bad_trav.status_code in {400, 403, 404}
+
+        # init_schema() also idempotently backfills legacy 'bookmark' rows in SQLite
+        c.db.init_schema()
+        with c.db.connect() as conn:
+            st = conn.execute("SELECT source_type FROM documents WHERE id = ?", (res.doc_id,)).fetchone()["source_type"]
+        assert st == "zhihu"

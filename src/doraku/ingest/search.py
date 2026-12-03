@@ -306,7 +306,7 @@ async def run_active_search(
             fetched = await plugin.fetch_item_content(item)
             if fetched.outcome != SyncOutcome.SUCCESS:
                 continue
-            source_type = "paper" if plan.platform == "arxiv" else ("bookmark" if plan.platform == "x" else "web")
+            source_type = "paper" if plan.platform == "arxiv" else ("x" if plan.platform == "x" else "web")
             note = f"[{plan.intent}] {plan.query}" + (f" ({plan.target_ref})" if plan.target_ref else "")
             ing = ingest_document(
                 coord,

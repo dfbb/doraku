@@ -393,6 +393,29 @@ class Database:
     def init_schema(self) -> None:
         with self.connect() as conn:
             conn.executescript(SCHEMA_SQL)
+            # Backfill legacy generic 'bookmark' source_type to the concrete discovery channel.
+            conn.execute(
+                """
+                UPDATE documents
+                SET source_type = (
+                    SELECT CASE
+                        WHEN disc.channel LIKE 'search_%' THEN substr(disc.channel, 8)
+                        ELSE disc.channel
+                    END
+                    FROM discoveries disc
+                    WHERE disc.doc_id = documents.id
+                      AND disc.channel IN ('zhihu', 'weibo', 'x', 'youtube', 'hackernews', 'search_x')
+                    ORDER BY disc.id ASC
+                    LIMIT 1
+                )
+                WHERE source_type = 'bookmark'
+                  AND EXISTS (
+                    SELECT 1 FROM discoveries disc
+                    WHERE disc.doc_id = documents.id
+                      AND disc.channel IN ('zhihu', 'weibo', 'x', 'youtube', 'hackernews', 'search_x')
+                  )
+                """
+            )
 
     def upsert_search_fts(self, doc_id: str, scope: str, title: str, body: str) -> None:
         with self.connect() as conn:
