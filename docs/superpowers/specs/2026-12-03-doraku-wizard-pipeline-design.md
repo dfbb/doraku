@@ -1,7 +1,7 @@
 # Doraku `--reinit`、首次启动 Wizard、Agent-Reach 登录与双泳道断点续传设计文档
 
 - **日期**：2026-12-03
-- **状态**：待评审
+- **状态**：已批准（2026-12-03）
 - **关联基线**：Doraku `main` (`e26b4ea`)
 
 ---
@@ -111,20 +111,21 @@
 
 #### 三步流程详情
 
-**第 1 步：指定初始个人文档目录（自动导入 + 自动归纳方法论与世界观）**
+**第 1 步：指定初始个人文档目录（递归上传/导入 + 自动归纳方法论与世界观）**
+- **定位说明（严格区分 Vault/Wiki 目录）**：此处指定的目录**仅作为只读导入源目录**用于递归扫描/上传个人演讲、采访与思考文稿，绝不作为 `vault_dir` 或 Wiki 存储目录，也绝不修改原目录内任何文件。
 - 表单包含：
-  - **本人姓名与别名**（`owner_names`，用于访谈稿严格区分本人与主持人）。
-  - **个人文档目录路径**（`personal_docs_dir`，输入框 + 「扫描目录」预览按钮）。
-  - **一键导入按钮**：「导入目录并归纳方法论与世界观」。
+  - **本人姓名与别名**（`owner_names`，用于 Markdown 访谈稿严格区分本人与主持人）。
+  - **两种递归目录导入方式并存**：
+    1. **浏览器选择文件夹递归上传**（`<input type="file" webkitdirectory multiple />`，支持从 macOS 浏览器跨网/Docker 递归上传整个文件夹并保留相对子目录名以便自动识别 `caifang/`、`speech/`、`think/`）。
+    2. **宿主机本地目录路径递归导入**（`personal_docs_dir` 路径输入框 + 「扫描目录」预览 + 「导入目录」按钮，Linux 本机零拷贝直读）。
   - 折叠区保留原有的「手动拖拽上传单个/多个文件」与「作为创作 Skill 导入」能力作为补充。
 - 后端接口：
-  - `POST /api/v1/onboarding/personal-dir/preview`：校验目录存在且可读，递归扫描支持扩展名（`.md`, `.markdown`, `.txt`, `.pdf`, `.epub`, `.srt`, `.vtt`），自动忽略隐藏目录（`.*`）、`node_modules`、`__pycache__` 及符号链接逃逸，返回总文件数、分类统计（采访/演讲/笔记/书籍）与前 50 个相对路径预览。
-  - **目录导入的 `is_self` 与发言人隔离规则（设计决策）**：
-    - `personal_docs_dir` 中的全部文件均视为用户本人资料（`is_self=True`；第三方参考书应走页面内「上传外部参考文件」且不勾选 `is_self`）。
-    - `.md`/`.markdown`/`.txt` 沿用 `import_personal_file`（`caifang`/`interview` 或含「采访/访谈」按 `owner_names` 剥离主持人台词）。
-    - `.srt`/`.vtt` 先用 `_parse_subtitles` 解析带时间戳的块；若处于访谈目录或文件名含「采访/访谈」，继续对每个字幕块按 `owner_names` 判定 `speaker_role`（仅匹配本人发言标记 `self`，保留时间戳），非访谈字幕全部标 `self`。
+  - `POST /api/v1/onboarding/personal-dir/preview`：校验宿主机目录存在且可读，递归扫描支持扩展名（`.md`, `.markdown`, `.txt`, `.pdf`, `.epub`），自动忽略隐藏目录（`.*`）、`node_modules`、`__pycache__` 及符号链接逃逸，返回总文件数、分类统计（采访/演讲/笔记/书籍）与前 50 个相对路径预览。
+  - **目录导入的 `is_self` 与发言人隔离规则（已确认）**：
+    - 个人目录中的全部文件均视为用户本人资料（`is_self=True`；第三方参考书走手动外部上传且不勾选 `is_self`）。
+    - 所有采访/访谈均为 Markdown/文本格式，`.md`/`.markdown`/`.txt` 沿用 `import_personal_file`（根据相对路径子目录 `caifang`/`interview` 或文件名含「采访/访谈」按 `owner_names` 严格剥离主持人台词）；无需处理 `.srt`/`.vtt` 字幕发言人分离。
     - `.pdf`/`.epub` 走 `import_uploaded_file(..., is_self=True)`，所有页/章块标 `speaker_role='self'`。
-  - `POST /api/v1/onboarding/personal-dir/import`：保存 `owner_names` 与 `personal_docs_dir` 至 `config.yaml`，创建（或复用当前未完结的）`kind='onboarding'` `pipeline_run`，在 Compute 泳道以 `Semaphore(4)` 并行导入全部文件（每文件落 checkpoint `stage="import_personal"`），导入完成后立即自动触发 **阶段 A：`synthesize_personal_core_drafts`** 生成 `wiki/me/methodology.md` 与 `wiki/me/worldview.md`；阶段 A 完成后若用户尚未点第 3 步，该 Run 置为 `status='awaiting_media'`，等待第 3 步衔接。前端显示实时导入与归纳状态，并允许用户直接进入第 2 步而无需死等 LLM 结束。
+  - `POST /api/v1/onboarding/personal-dir/import`：支持宿主机路径递归导入（保存 `owner_names` 与 `personal_docs_dir` 仅作下次导入快捷路径）；`POST /api/v1/onboarding/personal-dir/upload` 支持浏览器 `webkitdirectory` 批量递归上传（保留 `relative_paths` 暂存到 `runtime/staging/personal_upload_<run_id>/` 后走同一并发导入与检查点流程）。两者均创建/复用 `kind='onboarding'` `pipeline_run`，在 Compute 泳道以 `Semaphore(4)` 并行导入（每文件落 checkpoint `stage="import_personal"`），导入完成后立即自动触发 **阶段 A：`synthesize_personal_core_drafts`** 生成 `wiki/me/methodology.md` 与 `wiki/me/worldview.md`；阶段 A 完成后若用户尚未点第 3 步，该 Run 置为 `status='awaiting_media'`，等待第 3 步衔接。前端显示实时导入与归纳状态，并允许用户直接进入第 2 步而无需死等 LLM 结束。
 
 **第 2 步：上传 RSS OPML**
 - 拖拽或选择 `.opml` / `.xml` 文件调用 `POST /api/v1/onboarding/opml`，展示新增/去重订阅源数量与已导入的 RSS 列表预览（新增 `GET /api/v1/onboarding/rss-sources` 返回当前 RSS 源清单与总数）。
@@ -307,7 +308,8 @@ CREATE INDEX IF NOT EXISTS idx_pipeline_cp_run_lane ON pipeline_checkpoints(run_
 | `GET /api/v1/onboarding/wizard` | 获取首次引导状态、当前步骤、个人目录、统计、Cookie 与草案状态 |
 | `POST /api/v1/onboarding/wizard/state` | 更新 `wizard_step` 或标记 `wizard_completed`（支持跳过/完成） |
 | `POST /api/v1/onboarding/personal-dir/preview` | 扫描并预览宿主机个人文档目录的可导入文件清单 |
-| `POST /api/v1/onboarding/personal-dir/import` | 保存姓名与目录、触发并发导入 + 阶段 A 方法论/世界观归纳 |
+| `POST /api/v1/onboarding/personal-dir/import` | 宿主机目录路径递归导入 + 触发阶段 A 方法论/世界观归纳 |
+| `POST /api/v1/onboarding/personal-dir/upload` | 浏览器文件夹（`webkitdirectory`）递归上传 + 触发阶段 A 方法论/世界观归纳 |
 | `GET /api/v1/onboarding/rss-sources` | 获取当前已导入的 RSS 订阅源清单 |
 | `POST /api/v1/credentials/agent-reach/{platform}/login` | 通过 Agent-Reach 打开对应社媒登录页（无桌面时诚实返回提示） |
 | `POST /api/v1/credentials/agent-reach/{platform}/sync` | 通过 Agent-Reach CDP 读取该平台 Cookie 并写入 `CookieStore` |
