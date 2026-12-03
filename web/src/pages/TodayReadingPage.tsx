@@ -244,7 +244,7 @@ export function TodayReadingPage({
   }
 
   async function handleOpenRssEntry(entry: RssEntryItem) {
-    if (openingEntryId === entry.id) return;
+    if (openingEntryId !== null) return;
     setOpeningEntryId(entry.id);
     setRssError("");
     setNotice("");
@@ -457,7 +457,7 @@ export function TodayReadingPage({
                           <button
                             type="button"
                             className="rss-entry-btn"
-                            disabled={isOpening}
+                            disabled={openingEntryId !== null}
                             onClick={() => void handleOpenRssEntry(entry)}
                           >
                             {isOpening ? `正在抓取全文：${entry.title}` : entry.title}

@@ -111,6 +111,24 @@ export function filterCheckpoints(
   });
 }
 
+export interface PipelineActionAvailability {
+  canResume: boolean;
+  canRetryAll: boolean;
+}
+
+export function getPipelineActionAvailability(
+  status: string | null | undefined,
+  failedCount: number,
+): PipelineActionAvailability {
+  if (!status || status === "idle" || status === "running" || status === "awaiting_media") {
+    return { canResume: false, canRetryAll: false };
+  }
+  const canResume = status !== "completed";
+  const canRetryAll =
+    failedCount > 0 || status === "completed_with_errors" || status === "failed";
+  return { canResume, canRetryAll };
+}
+
 const DEFAULT_STAGES: PipelineStageInfo[] = [
   { stage: "import_personal", label: "个人导入", mode: "parallel", status: "pending", done: 0, total: 0, failed: 0 },
   { stage: "draft_me_core", label: "方法论/世界观", mode: "parallel", status: "pending", done: 0, total: 0, failed: 0 },
@@ -429,15 +447,9 @@ export function ProgressPage({ onNavigateOnboarding, onNavigateReading }: Progre
     : filteredCheckpoints.slice(0, 100);
 
   const failedTotalCount = data?.failed_items.length ?? 0;
-  const canResume =
-    hasRun &&
-    data?.status !== "running" &&
-    data?.status !== "completed" &&
-    busyAction === null;
-  const canRetryAll =
-    hasRun &&
-    (failedTotalCount > 0 || data?.status === "completed_with_errors" || data?.status === "failed") &&
-    busyAction === null;
+  const actionAvail = getPipelineActionAvailability(hasRun ? data?.status : "idle", failedTotalCount);
+  const canResume = actionAvail.canResume && busyAction === null;
+  const canRetryAll = actionAvail.canRetryAll && busyAction === null;
 
   return (
     <div className="workspace">

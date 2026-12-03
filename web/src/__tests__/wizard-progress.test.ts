@@ -7,7 +7,11 @@ import {
   parseOwnerNamesInput,
   resolvePipelineSourcesFromPlugins,
 } from "../components/OnboardingWizardFlow";
-import { computeBarSegments, filterCheckpoints } from "../pages/ProgressPage";
+import {
+  computeBarSegments,
+  filterCheckpoints,
+  getPipelineActionAvailability,
+} from "../pages/ProgressPage";
 
 describe("Wizard routing and progress helpers", () => {
   it("parses /progress deep link as progress route", () => {
@@ -81,5 +85,17 @@ describe("computeBarSegments", () => {
     expect(filterCheckpoints(items, "active", "all").map((x) => x.item_key)).toEqual(["b", "c"]);
     expect(filterCheckpoints(items, "done", "all").map((x) => x.item_key)).toEqual(["d", "e"]);
     expect(filterCheckpoints(items, "active", "compile").map((x) => x.item_key)).toEqual(["b", "c"]);
+  });
+
+  it("aligns resume and retry-all button availability with backend pipeline state machine", () => {
+    expect(getPipelineActionAvailability(undefined, 0)).toEqual({ canResume: false, canRetryAll: false });
+    expect(getPipelineActionAvailability("idle", 0)).toEqual({ canResume: false, canRetryAll: false });
+    expect(getPipelineActionAvailability("running", 3)).toEqual({ canResume: false, canRetryAll: false });
+    expect(getPipelineActionAvailability("awaiting_media", 0)).toEqual({ canResume: false, canRetryAll: false });
+    expect(getPipelineActionAvailability("completed", 0)).toEqual({ canResume: false, canRetryAll: false });
+    expect(getPipelineActionAvailability("paused", 0)).toEqual({ canResume: true, canRetryAll: false });
+    expect(getPipelineActionAvailability("paused", 2)).toEqual({ canResume: true, canRetryAll: true });
+    expect(getPipelineActionAvailability("completed_with_errors", 1)).toEqual({ canResume: true, canRetryAll: true });
+    expect(getPipelineActionAvailability("failed", 0)).toEqual({ canResume: true, canRetryAll: true });
   });
 });
