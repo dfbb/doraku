@@ -33,6 +33,7 @@ from doraku.api.routers import (
 from doraku.config import DorakuConfig
 from doraku.daemon.jobs import JobContext, JobEventBus, JobPhase, JobRunner
 from doraku.daemon.scheduler import DaemonScheduler
+from doraku.ingest.agent_reach_login import AgentReachLoginService
 from doraku.ingest.cookies import SUPPORTED_COOKIE_PLATFORMS, CookieStore
 from doraku.ingest.dedup import ingest_document
 from doraku.ingest.plugins.base import AgentReachAdapter
@@ -363,6 +364,11 @@ def create_app(
         default_model=cfg.strong_default_model,
         model_providers=model_providers,
     )
+    agent_reach_login = AgentReachLoginService(
+        cfg.resolved_agent_reach_home(),
+        cookie_store,
+        logger,
+    )
     container = DorakuContainer(
         cfg=cfg,
         db=db,
@@ -378,6 +384,7 @@ def create_app(
         active_search_plugin=active_search_plugin,
         work_service=work_service,
         chat_service=chat_service,
+        agent_reach_login=agent_reach_login,
     )
     _register_job_handlers(container)
 
@@ -430,6 +437,7 @@ def create_app(
                 bg_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await bg_task
+            await agent_reach_login.close()
             if acquire_lock:
                 coord.release_process_lock()
             logger.log("INFO", "api.app", "doraku daemon stopped")

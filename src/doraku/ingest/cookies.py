@@ -14,6 +14,7 @@ SUPPORTED_COOKIE_PLATFORMS: dict[str, tuple[str, ...]] = {
     "youtube": ("youtube.com",),
     "hackernews": ("news.ycombinator.com",),
 }
+PLATFORM_DOMAINS: dict[str, tuple[str, ...]] = SUPPORTED_COOKIE_PLATFORMS
 
 # Auth-bearing cookie names per platform (if any is present & unexpired -> has_auth=True).
 _PLATFORM_AUTH_KEYS: dict[str, tuple[str, ...]] = {
@@ -175,6 +176,60 @@ class CookieStore:
         if not src.exists():
             raise FileNotFoundError(f"Cookie file not found: {src}")
         return self.import_netscape_text(src.read_text(encoding="utf-8", errors="replace"), platform=platform)
+
+    def import_cdp_cookies(
+        self,
+        platform: str,
+        cdp_cookies: list[dict[str, Any]],
+        *,
+        now_ts: int | None = None,
+    ) -> int:
+        """Filter, convert, and atomically store unexpired CDP cookies for a single platform."""
+        pid = _validate_platform(platform)
+        domains = PLATFORM_DOMAINS[pid]
+        matched: list[CookieEntry] = []
+        for raw in cdp_cookies:
+            if not isinstance(raw, dict):
+                continue
+            domain = str(raw.get("domain") or "").strip()
+            name = str(raw.get("name") or "").strip()
+            value = str(raw.get("value") if raw.get("value") is not None else "")
+            cookie_path = str(raw.get("path") or "/")
+            if not domain or not name:
+                continue
+            if any(ch in field for field in (domain, cookie_path, name, value) for ch in ("\r", "\n", "\t", "\x00")):
+                continue
+
+            raw_expires = raw.get("expires")
+            if bool(raw.get("session", False)) or raw_expires is None:
+                expires = 0
+            else:
+                try:
+                    exp_val = float(raw_expires)
+                except (TypeError, ValueError):
+                    exp_val = 0.0
+                expires = int(exp_val) if exp_val > 0 else 0
+
+            entry = CookieEntry(
+                domain=domain,
+                include_subdomains=domain.startswith("."),
+                path=cookie_path,
+                secure=bool(raw.get("secure", False)),
+                expires=expires,
+                name=name,
+                value=value,
+                http_only=bool(raw.get("httpOnly", raw.get("http_only", False))),
+            )
+            if not entry.matches_domains(domains):
+                continue
+            if entry.is_expired(now_ts=now_ts):
+                continue
+            matched.append(entry)
+
+        if matched:
+            lines = ["# Netscape HTTP Cookie File", *[e.to_netscape_line() for e in matched], ""]
+            _atomic_write_private(self._platform_file(pid), "\n".join(lines))
+        return len(matched)
 
     def _load_platform_raw(self, platform: str) -> tuple[list[CookieEntry], str]:
         pid = _validate_platform(platform)

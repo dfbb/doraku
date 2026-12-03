@@ -83,6 +83,45 @@ async def delete_platform_cookies(
     return {"platform": norm_platform, "cleared": cleared}
 
 
+@router.post("/credentials/agent-reach/{platform}/login")
+async def start_agent_reach_login(
+    platform: str,
+    c: DorakuContainer = Depends(get_container),
+) -> dict[str, Any]:
+    norm_platform = platform.strip().lower()
+    try:
+        return await c.agent_reach_login.start_login(norm_platform)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/credentials/agent-reach/{platform}/sync")
+async def sync_agent_reach_cookies(
+    platform: str,
+    c: DorakuContainer = Depends(get_container),
+) -> dict[str, Any]:
+    norm_platform = platform.strip().lower()
+    try:
+        res = await c.agent_reach_login.sync_cookies(norm_platform)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    plugin_status: dict[str, Any] | None = None
+    if c.registry.get_source(norm_platform) is not None:
+        report = await c.registry.diagnose(norm_platform)
+        plugin_status = {
+            "plugin_id": report.plugin_id,
+            "status": report.status,
+            "message": report.message,
+            "details": report.details,
+        }
+    return {
+        **res,
+        "plugin_status": plugin_status,
+        "statuses": c.cookie_store.all_statuses(),
+    }
+
+
 @router.patch("/plugins/{plugin_id}")
 async def patch_plugin_enabled(
     plugin_id: str,
